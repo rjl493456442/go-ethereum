@@ -122,6 +122,19 @@ use separate accounts for play and real money. Unless you manually move
 accounts, `geth` will by default correctly separate the two networks and will not make any
 accounts available between them.*
 
+### Proxying outbound peer connections
+
+Set `ALL_PROXY` (or `all_proxy`) before starting `geth` to route its outbound
+TCP peer connections through SOCKS5.
+
+```shell
+all_proxy=socks5://127.0.0.1:7891 geth
+```
+
+Use `NO_PROXY` (or `no_proxy`) to bypass the proxy for specific peer IP
+addresses or CIDR ranges. UDP peer discovery and DNS lookups use the system
+network directly.
+
 ### Configuration
 
 As an alternative to passing the numerous flags to the `geth` binary, you can also pass a

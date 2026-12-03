@@ -166,7 +166,10 @@ func loadBaseConfig(ctx *cli.Context) gethConfig {
 
 // makeConfigNode loads geth configuration and creates a blank node instance.
 func makeConfigNode(ctx *cli.Context) (*node.Node, gethConfig) {
-	cfg := loadBaseConfig(ctx)
+	return makeNode(ctx, loadBaseConfig(ctx))
+}
+
+func makeNode(ctx *cli.Context, cfg gethConfig) (*node.Node, gethConfig) {
 	stack, err := node.New(&cfg.Node)
 	if err != nil {
 		utils.Fatalf("Failed to create the protocol stack: %v", err)
@@ -226,7 +229,11 @@ func constructDevModeBanner(ctx *cli.Context, cfg gethConfig) string {
 
 // makeFullNode loads geth configuration and creates the Ethereum backend.
 func makeFullNode(ctx *cli.Context) *node.Node {
-	stack, cfg := makeConfigNode(ctx)
+	cfg := loadBaseConfig(ctx)
+	if err := configureP2PProxy(&cfg.Node.P2P); err != nil {
+		utils.Fatalf("Invalid P2P proxy configuration: %v", err)
+	}
+	stack, cfg := makeNode(ctx, cfg)
 
 	// The initialization of the KZG library can take up to 2 seconds
 	// We start this here in parallel, so it should be available
