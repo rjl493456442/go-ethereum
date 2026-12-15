@@ -37,6 +37,7 @@ import (
 type statePrefetcher struct {
 	config *params.ChainConfig // Chain configuration options
 	chain  *HeaderChain        // Canonical block chain
+	calls  *TxPrewarmer        // Optional read hints from pending transactions
 }
 
 // newStatePrefetcher initialises a new statePrefetcher.
@@ -99,6 +100,30 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, j
 					for _, slot := range list.StorageKeys {
 						reader.Storage(list.Address, slot)
 					}
+				}
+			}
+			// A recorded access set is a prefetch hint even if an earlier
+			// transaction will invalidate it. Avoid another speculative EVM
+			// run. The processor still validates all inputs independently.
+			if p.calls != nil {
+				if entry := p.calls.get(header.ParentHash, tx.Hash()); entry != nil {
+					for addr := range entry.effects.accounts {
+						reader.Account(addr)
+					}
+					if entry.rules.IsAmsterdam {
+						for slot := range entry.effects.slots {
+							reader.Storage(slot.addr, slot.key)
+						}
+					} else {
+						// Untouched read-only slots can be verified without I/O.
+						// SetState still needs the original value for journaling.
+						for _, op := range entry.effects.ops {
+							if op.kind == callStore {
+								reader.Storage(op.addr, op.key)
+							}
+						}
+					}
+					return nil
 				}
 			}
 			// Execute the message to preload the implicit touched states

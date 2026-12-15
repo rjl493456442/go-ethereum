@@ -414,6 +414,28 @@ func (s *StateDB) GetState(addr common.Address, hash common.Hash) common.Hash {
 	return common.Hash{}
 }
 
+// StorageUnchanged reports whether a slot of an already loaded account is
+// known to have its value from root. Only use this with a plain parent-state
+// reader, before computing intermediate roots. In particular, a parallel
+// worker's reader can contain earlier BAL writes absent from the local maps.
+func (s *StateDB) StorageUnchanged(root common.Hash, addr common.Address, key common.Hash) bool {
+	if root != s.originalRoot || s.trie != nil || s.stateAccessList != nil || s.witness != nil {
+		return false
+	}
+	if _, overlay := s.reader.(*ReaderWithBlockLevelAccessList); overlay {
+		return false
+	}
+	obj := s.stateObjects[addr]
+	if obj == nil || obj.origin == nil || obj.selfDestructed || obj.newContract || s.stateObjectsDestruct[addr] != nil {
+		return false
+	}
+	// Finalise moves dirty slots into pendingStorage. Check both sides of
+	// that boundary, including writes made by pre-block system calls.
+	_, dirty := obj.dirtyStorage[key]
+	_, pending := obj.pendingStorage[key]
+	return !dirty && !pending
+}
+
 // GetCommittedState retrieves the value associated with the specific key
 // without any mutations caused in the current execution.
 func (s *StateDB) GetCommittedState(addr common.Address, hash common.Hash) common.Hash {

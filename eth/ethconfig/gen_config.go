@@ -26,6 +26,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		NoPruning               bool
 		NoPrefetch              bool
 		NoPrecompileCache       bool
+		TxPrewarm               bool   `toml:",omitempty"`
+		TxPrewarmShadow         bool   `toml:",omitempty"`
 		TxLookupLimit           uint64 `toml:",omitempty"`
 		TransactionHistory      uint64 `toml:",omitempty"`
 		LogHistory              uint64 `toml:",omitempty"`
@@ -81,6 +83,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.NoPruning = c.NoPruning
 	enc.NoPrefetch = c.NoPrefetch
 	enc.NoPrecompileCache = c.NoPrecompileCache
+	enc.TxPrewarm = c.TxPrewarm
+	enc.TxPrewarmShadow = c.TxPrewarmShadow
 	enc.TxLookupLimit = c.TxLookupLimit
 	enc.TransactionHistory = c.TransactionHistory
 	enc.LogHistory = c.LogHistory
@@ -140,6 +144,8 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		NoPruning               *bool
 		NoPrefetch              *bool
 		NoPrecompileCache       *bool
+		TxPrewarm               *bool   `toml:",omitempty"`
+		TxPrewarmShadow         *bool   `toml:",omitempty"`
 		TxLookupLimit           *uint64 `toml:",omitempty"`
 		TransactionHistory      *uint64 `toml:",omitempty"`
 		LogHistory              *uint64 `toml:",omitempty"`
@@ -215,6 +221,12 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.NoPrecompileCache != nil {
 		c.NoPrecompileCache = *dec.NoPrecompileCache
+	}
+	if dec.TxPrewarm != nil {
+		c.TxPrewarm = *dec.TxPrewarm
+	}
+	if dec.TxPrewarmShadow != nil {
+		c.TxPrewarmShadow = *dec.TxPrewarmShadow
 	}
 	if dec.TxLookupLimit != nil {
 		c.TxLookupLimit = *dec.TxLookupLimit

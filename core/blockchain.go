@@ -219,6 +219,8 @@ type BlockChainConfig struct {
 	// Misc options
 	NoPrefetch        bool            // Whether to disable heuristic state prefetching when processing blocks
 	NoPrecompileCache bool            // Whether to disable precompile result caching when processing blocks
+	TxPrewarm         bool            // Reuse validated pending transaction calls during payload import
+	TxPrewarmShadow   bool            // Check predictions against native execution without replaying them
 	Overrides         *ChainOverrides // Optional chain config overrides
 	VmConfig          vm.Config       // Config options for the EVM Interpreter
 
@@ -343,6 +345,7 @@ type BlockChain struct {
 	codedb          *state.CodeDB                    // The database handler for maintaining contract codes.
 	jumpDestCache   vm.JumpDestCache                 // Shared JUMPDEST analysis cache for block processing
 	precompileCache *vm.PrecompileCache              // Shared precompile result cache for block processing, nil when disabled
+	prewarmer       *TxPrewarmer                     // Optional pending transaction cache for live payloads
 	txIndexer       *txIndexer                       // Transaction indexer, might be nil if not enabled
 
 	hc               *HeaderChain
@@ -456,6 +459,9 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	bc.validator = NewBlockValidator(chainConfig, bc)
 	bc.prefetcher = newStatePrefetcher(chainConfig, bc.hc)
 	bc.processor = NewStateProcessor(bc.hc)
+	if (cfg.TxPrewarm || cfg.TxPrewarmShadow) && prewarmSupported(cfg.VmConfig) && !cfg.StatelessSelfValidation {
+		bc.prewarmer = newTxPrewarmer(bc, cfg.TxPrewarmShadow)
+	}
 
 	genesisHeader := bc.GetHeaderByNumber(0)
 	if genesisHeader == nil {
@@ -2102,7 +2108,21 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 			StatelessSelfValidation: bc.cfg.StatelessSelfValidation,
 			EnableWitnessStats:      bc.cfg.EnableWitnessStats,
 		}
-		res, err := bc.ProcessBlock(ctx, parent.Root, block, config)
+		var warmer *TxPrewarmer
+		if !setHead && !config.MakeWitness && bc.prewarmer != nil && bc.prewarmer.Busy() && !bc.prewarmer.disabled.Load() {
+			warmer = bc.prewarmer
+		}
+		res, err := bc.processBlock(ctx, parent.Root, block, config, warmer)
+		if err == errRetryWithoutPrewarm {
+			// The speculative state and its prefetchers have been discarded.
+			// Only native execution can declare this payload invalid.
+			res, err = bc.ProcessBlock(ctx, parent.Root, block, config)
+			if err == nil {
+				prewarmDiverged.Mark(1)
+				warmer.disabled.Store(true)
+				log.Error("Payload accepted after native retry, disabling transaction cache", "hash", block.Hash())
+			}
+		}
 		if err != nil {
 			return nil, it.index, err
 		}
@@ -2240,7 +2260,7 @@ func (bc *BlockChain) useBALExecution(block *types.Block, vmConfig vm.Config, wa
 //     speculative whole-block prefetcher share one cached reader.
 //
 //   - No prefetching: a plain reader, with a no-op cleanup.
-func (bc *BlockChain) setupExecutionState(parentRoot common.Hash, block *types.Block, vmConfig vm.Config, config ExecuteConfig, interrupt *atomic.Bool, execIndex *atomic.Int64) (*state.StateDB, func(*blockProcessingResult), error) {
+func (bc *BlockChain) setupExecutionState(parentRoot common.Hash, block *types.Block, vmConfig vm.Config, config ExecuteConfig, interrupt *atomic.Bool, execIndex *atomic.Int64, calls *TxPrewarmer) (*state.StateDB, func(*blockProcessingResult), error) {
 	noop := func(*blockProcessingResult) {}
 
 	var sdb state.Database
@@ -2310,7 +2330,13 @@ func (bc *BlockChain) setupExecutionState(parentRoot common.Hash, block *types.B
 				// Disable tracing for prefetcher executions.
 				vmCfg := vmConfig
 				vmCfg.Tracer = nil
-				bc.prefetcher.Prefetch(block, throwaway, bc.jumpDestCache, bc.precompileCache.PrefetchView(), vmCfg, interrupt, execIndex)
+				prefetcher := bc.prefetcher
+				if calls != nil && !calls.shadow {
+					p := newStatePrefetcher(bc.chainConfig, bc.hc)
+					p.calls = calls
+					prefetcher = p
+				}
+				prefetcher.Prefetch(block, throwaway, bc.jumpDestCache, bc.precompileCache.PrefetchView(), vmCfg, interrupt, execIndex)
 
 				blockPrefetchExecuteTimer.Update(time.Since(start))
 				if interrupt.Load() {
@@ -2350,6 +2376,10 @@ func (bc *BlockChain) trackPrefetch() bool {
 // ProcessBlock executes and validates the given block. If there was no error
 // it writes the block and associated state to database.
 func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, block *types.Block, config ExecuteConfig) (result *blockProcessingResult, blockEndErr error) {
+	return bc.processBlock(ctx, parentRoot, block, config, nil)
+}
+
+func (bc *BlockChain) processBlock(ctx context.Context, parentRoot common.Hash, block *types.Block, config ExecuteConfig, warmer *TxPrewarmer) (result *blockProcessingResult, blockEndErr error) {
 	var (
 		err       error
 		startTime = time.Now()
@@ -2365,7 +2395,7 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 
 	// Set up the state reader feeding execution, along with a cleanup to run once
 	// processing is complete (stop the prefetcher, upload reader statistics).
-	statedb, cleanup, err := bc.setupExecutionState(parentRoot, block, vmConfig, config, &interrupt, &execIndex)
+	statedb, cleanup, err := bc.setupExecutionState(parentRoot, block, vmConfig, config, &interrupt, &execIndex, warmer)
 	if err != nil {
 		return nil, err
 	}
@@ -2410,19 +2440,31 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 	}
 
 	// Process block using the parent state as reference point
+	processor := bc.processor
+	var hits uint64
+	if p, ok := processor.(*StateProcessor); ok && warmer != nil {
+		// The chain's shared processor can also be used for tracing and
+		// historical queries. Only the live import gets a cache handle.
+		processor = &StateProcessor{chain: p.chain, prewarmer: warmer}
+		hits = warmer.hits.Load()
+	}
 	stats := new(ExecuteStats)
 	pctx, _, spanEnd := telemetry.StartSpan(ctx, "bc.processor.Process")
-	res, err := bc.processor.Process(pctx, block, statedb, bc.jumpDestCache, bc.precompileCache, vmConfig, &execIndex, &stats.Process)
+	res, err := processor.Process(pctx, block, statedb, bc.jumpDestCache, bc.precompileCache, vmConfig, &execIndex, &stats.Process)
 	spanEnd(&err)
-	if err != nil {
-		bc.reportBadBlock(block, res, err)
-		return nil, err
+	if warmer != nil && warmer.probeFailed.Load() {
+		return nil, errRetryWithoutPrewarm
 	}
-
-	_, _, spanEnd = telemetry.StartSpan(ctx, "bc.validator.ValidateState")
-	err = bc.validator.ValidateState(block, statedb, res, false, &stats.Validate)
-	spanEnd(&err)
+	if err == nil {
+		_, _, spanEnd = telemetry.StartSpan(ctx, "bc.validator.ValidateState")
+		err = bc.validator.ValidateState(block, statedb, res, false, &stats.Validate)
+		spanEnd(&err)
+	}
 	if err != nil {
+		if warmer != nil && warmer.hits.Load() != hits {
+			log.Warn("Retrying payload without transaction cache", "hash", block.Hash(), "err", err)
+			return nil, errRetryWithoutPrewarm
+		}
 		bc.reportBadBlock(block, res, err)
 		return nil, err
 	}
@@ -2887,6 +2929,10 @@ func (bc *BlockChain) InsertBlockWithoutSetHead(ctx context.Context, block *type
 		return nil, errChainStopped
 	}
 	defer bc.chainmu.Unlock()
+	if bc.prewarmer != nil {
+		bc.prewarmer.pause()
+		defer bc.prewarmer.busy.Store(false)
+	}
 
 	witness, _, err = bc.insertChain(ctx, types.Blocks{block}, false, makeWitness)
 	return

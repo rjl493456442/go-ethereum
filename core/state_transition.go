@@ -299,6 +299,10 @@ type Message struct {
 	// execution after Amsterdam, instead of capping it at params.MaxTxGas and
 	// moving the remainder into the EIP-8037 state gas reservoir.
 	skipExecutionGasCap bool
+
+	// Only populated for a pending transaction being recorded or a matching
+	// signed transaction in a live payload. Never set by RPC or system calls.
+	prewarm *prewarmedCall
 }
 
 // SkipNonceCheck disables the check of the message nonce against the account
@@ -935,7 +939,16 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 	child := st.gasRemaining.ForwardAll()
 	st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
 
-	ret, result, vmerr := st.evm.Call(msg.From, st.to(), msg.Data, child, value)
+	var (
+		ret    []byte
+		result vm.GasBudget
+		vmerr  error
+	)
+	if msg.prewarm != nil {
+		ret, result, vmerr = msg.prewarm.call(st, child, value)
+	} else {
+		ret, result, vmerr = st.evm.Call(msg.From, st.to(), msg.Data, child, value)
+	}
 	st.gasRemaining.Absorb(result, st.evm.Config.Tracer)
 
 	// If the call frame reverts or halts exceptionally, the charged state-gas

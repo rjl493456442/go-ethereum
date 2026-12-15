@@ -105,6 +105,8 @@ type Config struct {
 	NoPruning         bool // Whether to disable pruning and flush everything to disk
 	NoPrefetch        bool // Whether to disable prefetching and only load state on demand
 	NoPrecompileCache bool // Whether to disable precompile result caching
+	TxPrewarm         bool `toml:",omitempty"` // Reuse validated pending transaction calls during payload import
+	TxPrewarmShadow   bool `toml:",omitempty"` // Compare predictions against native execution without replay
 
 	// Deprecated: use 'TransactionHistory' instead.
 	TxLookupLimit uint64 `toml:",omitempty"` // The maximum number of blocks from head whose tx indices are reserved.

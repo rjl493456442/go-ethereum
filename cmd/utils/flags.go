@@ -531,6 +531,12 @@ var (
 		Usage:    "Disable precompile result caching",
 		Category: flags.PerfCategory,
 	}
+	CacheTxPrewarmFlag = &cli.StringFlag{
+		Name:     "cache.txprewarm",
+		Usage:    "Experimental pending transaction pre-execution during live sync (off, shadow, replay)",
+		Value:    "off",
+		Category: flags.PerfCategory,
+	}
 	CachePreimagesFlag = &cli.BoolFlag{
 		Name:     "cache.preimages",
 		Usage:    "Enable recording the SHA3/keccak preimages of trie keys",
@@ -1890,6 +1896,14 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	}
 	if ctx.IsSet(CacheNoPrecompileFlag.Name) {
 		cfg.NoPrecompileCache = ctx.Bool(CacheNoPrecompileFlag.Name)
+	}
+	if ctx.IsSet(CacheTxPrewarmFlag.Name) {
+		mode := ctx.String(CacheTxPrewarmFlag.Name)
+		if mode != "off" && mode != "shadow" && mode != "replay" {
+			Fatalf("--%s must be 'off', 'shadow' or 'replay'", CacheTxPrewarmFlag.Name)
+		}
+		cfg.TxPrewarm = mode == "replay"
+		cfg.TxPrewarmShadow = mode == "shadow"
 	}
 	if ctx.IsSet(CachePreimagesFlag.Name) {
 		cfg.Preimages = ctx.Bool(CachePreimagesFlag.Name)

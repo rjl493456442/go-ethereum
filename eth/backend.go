@@ -99,6 +99,7 @@ type Ethereum struct {
 	blobCache      *blobpool.Cache
 	localTxTracker *locals.TxTracker
 	blockchain     *core.BlockChain
+	stopTxPrewarm  func()
 
 	handler *handler
 	discmix *enode.FairMix
@@ -239,6 +240,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			TrieCleanLimit:          config.TrieCleanCache,
 			NoPrefetch:              config.NoPrefetch,
 			NoPrecompileCache:       config.NoPrecompileCache,
+			TxPrewarm:               config.TxPrewarm,
+			TxPrewarmShadow:         config.TxPrewarmShadow,
 			TrieDirtyLimit:          config.TrieDirtyCache,
 			ArchiveMode:             config.NoPruning,
 			TrieTimeLimit:           config.TrieTimeout,
@@ -480,6 +483,9 @@ func (s *Ethereum) Start() error {
 
 	// Start the networking layer
 	s.handler.Start(s.p2pServer.MaxPeers)
+	if warmer := s.blockchain.TxPrewarmer(); warmer != nil {
+		s.stopTxPrewarm = s.startTxPrewarm(warmer)
+	}
 
 	// Start the connection manager with inclusion-based peer protection.
 	s.dropper.Start(s.p2pServer, func() bool { return !s.Synced() }, s.handler.txTracker.GetAllPeerStats)
@@ -612,6 +618,9 @@ func (s *Ethereum) Stop() error {
 	s.handler.Stop()
 
 	// Then stop everything else.
+	if s.stopTxPrewarm != nil {
+		s.stopTxPrewarm()
+	}
 	ch := make(chan struct{})
 	s.closeFilterMaps <- ch
 	<-ch

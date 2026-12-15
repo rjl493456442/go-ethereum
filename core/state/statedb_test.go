@@ -37,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -1410,6 +1411,62 @@ func TestDeleteStorage(t *testing.T) {
 	if slowRes != fastRes {
 		t.Fatalf("difference found:\nfast: %v\nslow: %v\n", fastRes, slowRes)
 	}
+}
+
+func TestStorageUnchanged(t *testing.T) {
+	db := NewDatabaseForTesting()
+	state, _ := New(types.EmptyRootHash, db)
+	addr := common.Address{1}
+	key, other := common.Hash{1}, common.Hash{2}
+	state.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+	state.SetState(addr, key, common.Hash{1})
+	root, err := state.Commit(params.Rules{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(s *StateDB, slot common.Hash, want bool) {
+		t.Helper()
+		if got := s.StorageUnchanged(root, addr, slot); got != want {
+			t.Fatalf("StorageUnchanged(%x) = %t, want %t", slot, got, want)
+		}
+	}
+	check(state, key, false) // Account not loaded yet.
+	state.Touch(addr)
+	check(state, key, true)
+	if state.StorageUnchanged(types.EmptyRootHash, addr, key) {
+		t.Fatal("accepted a different parent root")
+	}
+
+	collecting := state.Copy()
+	collecting.Prepare(params.Rules{IsAmsterdam: true}, common.Address{}, common.Address{}, nil, nil, nil)
+	check(collecting, key, false)
+	reader := NewReaderWithBlockLevelAccessList(state.Reader(), new(bal.BlockAccessList).Lookup(), 1)
+	worker, err := NewWithReader(root, db, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.Touch(addr)
+	check(worker, key, false)
+
+	recreated := state.Copy()
+	recreated.SelfDestruct(addr)
+	check(recreated, key, false)
+	recreated.Finalise(params.Rules{})
+	recreated.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+	check(recreated, key, false)
+
+	state.SetState(addr, key, common.Hash{})
+	check(state, key, false) // Dirty deletion.
+	check(state, other, true)
+	state.Finalise(params.Rules{})
+	check(state, key, false) // Pending deletion.
+	check(state, other, true)
+	state.IntermediateRoot(params.Rules{})
+	check(state, other, false)
 }
 
 func TestStorageDirtiness(t *testing.T) {

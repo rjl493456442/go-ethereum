@@ -1,0 +1,398 @@
+// Copyright 2026 The go-ethereum Authors
+// This file is part of the go-ethereum library.
+//
+// The go-ethereum library is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// The go-ethereum library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
+
+package core
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math/big"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/metrics"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
+)
+
+const (
+	prewarmCacheBytes = 64 << 20
+	prewarmMaxReturn  = 64 << 10
+)
+
+var (
+	prewarmRecorded       = metrics.NewRegisteredMeter("chain/prewarm/recorded", nil)
+	prewarmAbsent         = metrics.NewRegisteredMeter("chain/prewarm/absent", nil)
+	prewarmLate           = metrics.NewRegisteredMeter("chain/prewarm/late", nil)
+	prewarmContextMiss    = metrics.NewRegisteredMeter("chain/prewarm/contextmiss", nil)
+	prewarmStateMiss      = metrics.NewRegisteredMeter("chain/prewarm/statemiss", nil)
+	prewarmReplayed       = metrics.NewRegisteredMeter("chain/prewarm/replayed", nil)
+	prewarmShadowHit      = metrics.NewRegisteredMeter("chain/prewarm/shadow/hit", nil)
+	prewarmDiverged       = metrics.NewRegisteredMeter("chain/prewarm/diverged", nil)
+	prewarmBackgroundTime = metrics.NewRegisteredTimer("chain/prewarm/background", nil)
+	prewarmSeenLead       = metrics.NewRegisteredTimer("chain/prewarm/shadow/seenlead", nil)
+	prewarmReadyLead      = metrics.NewRegisteredTimer("chain/prewarm/shadow/readylead", nil)
+	prewarmValidationTime = metrics.NewRegisteredTimer("chain/prewarm/validation", nil)
+	prewarmReplayTime     = metrics.NewRegisteredTimer("chain/prewarm/replay", nil)
+	prewarmShadowTime     = metrics.NewRegisteredTimer("chain/prewarm/shadow/execution", nil)
+
+	errRetryWithoutPrewarm = errors.New("retry payload without transaction cache")
+)
+
+// TxPrewarmer owns one generation of immutable CALL results. A worker may
+// publish only while its generation is current. No import waits for a worker.
+type TxPrewarmer struct {
+	chain       *BlockChain
+	shadow      bool
+	busy        atomic.Bool
+	disabled    atomic.Bool // Fail closed on a confirmed prediction mismatch
+	probeFailed atomic.Bool // A speculative read set a database error during import
+
+	mu      sync.RWMutex
+	parent  common.Hash
+	entries map[common.Hash]*prewarmedCall
+	size    uint64
+	active  map[*vm.EVM]struct{}
+
+	hits, misses, shadowHits atomic.Uint64
+}
+
+func newTxPrewarmer(chain *BlockChain, shadow bool) *TxPrewarmer {
+	return &TxPrewarmer{chain: chain, shadow: shadow, active: make(map[*vm.EVM]struct{})}
+}
+
+// TxPrewarmer returns the local pending transaction cache, or nil if disabled.
+func (bc *BlockChain) TxPrewarmer() *TxPrewarmer { return bc.prewarmer }
+
+// Reset retires all work on the previous canonical head.
+func (w *TxPrewarmer) Reset(parent *types.Header) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for evm := range w.active {
+		evm.Cancel()
+	}
+	w.parent = parent.Hash()
+	w.entries = make(map[common.Hash]*prewarmedCall)
+	w.size = 0
+}
+
+// Busy reports whether a payload import is in progress.
+func (w *TxPrewarmer) Busy() bool { return w.busy.Load() }
+
+// pause runs under the chain write lock. In-flight work cannot publish a
+// partial result, even if the interpreter returns success after cancellation.
+func (w *TxPrewarmer) pause() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.busy.Store(true)
+	w.probeFailed.Store(false)
+	for evm := range w.active {
+		evm.Cancel()
+	}
+}
+
+// TxPrewarmCandidate cheaply filters out transfers, creation, blobs and
+// authorization lists before scheduling. State-dependent checks run later.
+func TxPrewarmCandidate(tx *types.Transaction) bool {
+	return tx.Type() <= types.DynamicFeeTxType && tx.To() != nil && tx.Value().Sign() == 0
+}
+
+func prewarmSupported(cfg vm.Config) bool {
+	return cfg.Tracer == nil && !cfg.NoBaseFee && !cfg.EnablePreimageRecording && len(cfg.ExtraEips) == 0
+}
+
+// Prewarm executes one transaction on a fresh view of the parent. The next
+// slot and its beneficiary are guesses, never inputs trusted by the importer.
+func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *types.Transaction) {
+	if ctx.Err() != nil || w.disabled.Load() || !TxPrewarmCandidate(tx) || parent.BaseFee == nil || !prewarmSupported(w.chain.cfg.VmConfig) {
+		return
+	}
+	parentHash, hash := parent.Hash(), tx.Hash()
+	w.mu.RLock()
+	skip := w.Busy() || parentHash != w.parent || w.entries[hash] != nil || w.size >= prewarmCacheBytes
+	w.mu.RUnlock()
+	if skip {
+		return
+	}
+	defer prewarmBackgroundTime.UpdateSince(time.Now())
+	config := w.chain.Config()
+	header := &types.Header{
+		ParentHash: parentHash,
+		Number:     new(big.Int).Add(parent.Number, common.Big1),
+		Difficulty: new(big.Int),
+		Time:       parent.Time + 12,
+		GasLimit:   parent.GasLimit,
+		BaseFee:    eip1559.CalcBaseFee(config, parent),
+	}
+	if !config.IsShanghai(header.Number, header.Time) {
+		return
+	}
+	if config.IsCancun(header.Number, header.Time) {
+		excess := eip4844.CalcExcessBlobGas(config, parent, header.Time)
+		header.ExcessBlobGas = &excess
+	}
+	if parent.SlotNumber != nil {
+		slot := *parent.SlotNumber + 1
+		header.SlotNumber = &slot
+	}
+	msg, err := TransactionToMessage(tx, types.MakeSigner(config, header.Number, header.Time), header.BaseFee)
+	if err != nil {
+		return
+	}
+	db, err := w.chain.StateAtForkBoundary(parent, header)
+	if err != nil || db.GetNonce(msg.From) != msg.Nonce || db.GetCodeSize(msg.From) != 0 || db.GetCodeSize(*msg.To) == 0 || db.Error() != nil {
+		return
+	}
+	block := NewEVMBlockContext(header, w.chain, &header.Coinbase)
+	entry := &prewarmedCall{
+		owner: w, hash: hash, root: parent.Root, sender: msg.From, number: header.Number.Uint64(),
+		baseFee: block.BaseFee, blobFee: block.BlobBaseFee, gasPrice: *msg.GasPrice,
+		time: block.Time, slot: block.SlotNum, gasLimit: block.GasLimit,
+		stateCost: block.CostPerStateByte,
+	}
+	evm := vm.NewEVM(block, db, config, vm.Config{Tracer: entry.hooks()})
+	defer evm.Release()
+	entry.rules = evm.GetRules()
+	w.mu.Lock()
+	if w.Busy() || w.parent != parentHash || ctx.Err() != nil {
+		w.mu.Unlock()
+		return
+	}
+	w.active[evm] = struct{}{}
+	w.mu.Unlock()
+	stop := context.AfterFunc(ctx, evm.Cancel)
+	defer stop()
+
+	msg.prewarm = entry
+	db.SetTxContext(hash, 0, 1)
+	result, err := ApplyMessage(evm, msg, NewGasPool(header.GasLimit))
+	if err == nil && !result.Failed() && !evm.Cancelled() {
+		db.Finalise(entry.rules)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.active, evm)
+	if err != nil || result.Failed() || db.Error() != nil || entry.invalid || entry.effects == nil ||
+		evm.Cancelled() || ctx.Err() != nil || w.parent != parentHash || w.Busy() || w.disabled.Load() || w.entries[hash] != nil {
+		return
+	}
+	// Charge for the entry itself and the bounded set of BLOCKHASH queries.
+	size := 1024 + entry.effects.size() + uint64(len(entry.ret)) + 96*uint64(len(entry.hashes))
+	if size > prewarmCacheBytes-w.size {
+		return
+	}
+	entry.seen, entry.ready = tx.Time(), time.Now()
+	w.entries[hash] = entry
+	w.size += size
+	prewarmRecorded.Mark(1)
+}
+
+func (w *TxPrewarmer) lookup(ctx context.Context, parent common.Hash, tx *types.Transaction, evm *vm.EVM, db *state.StateDB) *prewarmedCall {
+	if !prewarmSupported(evm.Config) || db.Witness() != nil {
+		return nil
+	}
+	entry := w.get(parent, tx.Hash())
+	if entry == nil {
+		prewarmAbsent.Mark(1)
+		return nil
+	}
+	// The Engine API timestamps the request before decoding it. Exclude
+	// predictions that only finished while the payload was being prepared.
+	if arrival, ok := prepareStart(ctx); ok {
+		if entry.ready.After(arrival) {
+			prewarmLate.Mark(1)
+			return nil
+		}
+		if w.shadow {
+			prewarmReadyLead.Update(arrival.Sub(entry.ready))
+			if !entry.seen.IsZero() && !entry.seen.After(arrival) {
+				prewarmSeenLead.Update(arrival.Sub(entry.seen))
+			}
+		}
+	}
+	return entry
+}
+
+func (w *TxPrewarmer) get(parent, hash common.Hash) *prewarmedCall {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.parent != parent || w.disabled.Load() {
+		return nil
+	}
+	return w.entries[hash]
+}
+
+// prewarmedCall holds only the top frame. Nonce, gas purchase, authorization,
+// settlement and receipt construction are always run by the real transition.
+type prewarmedCall struct {
+	owner       *TxPrewarmer
+	hash        common.Hash
+	root        common.Hash
+	sender      common.Address
+	rules       params.Rules
+	invalid     bool
+	seen, ready time.Time
+
+	number    uint64
+	time      uint64
+	slot      uint64
+	gasLimit  uint64
+	stateCost uint64
+	baseFee   *big.Int
+	blobFee   *big.Int
+	gasPrice  uint256.Int
+	observed  [256]bool
+	hashes    map[uint64]common.Hash
+
+	in, out vm.GasBudget
+	effects *callEffects
+	ret     []byte
+}
+
+// Only the speculative interpreter needs hooks. Record observations across all
+// frames, including calls which return without reading any persistent state.
+func (c *prewarmedCall) hooks() *tracing.Hooks {
+	return &tracing.Hooks{
+		OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, _ int, _ error) {
+			c.observed[op] = true
+			switch vm.OpCode(op) {
+			case vm.CREATE, vm.CREATE2, vm.SELFDESTRUCT, vm.SETSELFDELEGATE:
+				c.invalid = true
+			}
+		},
+		OnBlockHashRead: func(n uint64, hash common.Hash) {
+			if hash == (common.Hash{}) {
+				c.invalid = true
+				return
+			}
+			if c.hashes == nil {
+				c.hashes = make(map[uint64]common.Hash)
+			}
+			c.hashes[n] = hash
+		},
+		OnEnter: func(_ int, _ byte, _, to common.Address, _ []byte, _ uint64, _ *big.Int) {
+			// EIP-8151 makes ecrecover stateful.
+			if c.rules.IsBogota && to == (common.Address{19: 1}) {
+				c.invalid = true
+			}
+		},
+		OnExit: func(_ int, _ []byte, _ uint64, err error, reverted bool) {
+			if err != nil || reverted {
+				c.invalid = true
+			}
+		},
+	}
+}
+
+func (c *prewarmedCall) matchesContext(st *stateTransition, gas vm.GasBudget) bool {
+	b := &st.evm.Context
+	if c.sender != st.msg.From || c.rules != st.evm.GetRules() || c.in != gas ||
+		b.Random == nil || !b.BlockNumber.IsUint64() || c.number != b.BlockNumber.Uint64() ||
+		b.BaseFee == nil || c.baseFee.Cmp(b.BaseFee) != 0 || c.gasPrice != *st.msg.GasPrice ||
+		c.stateCost != b.CostPerStateByte || (c.blobFee == nil) != (b.BlobBaseFee == nil) ||
+		(c.blobFee != nil && c.blobFee.Cmp(b.BlobBaseFee) != 0) {
+		return false
+	}
+	// The unknown beneficiary and randomness were zero in the predicted header.
+	if (c.observed[vm.COINBASE] && b.Coinbase != (common.Address{})) ||
+		(c.observed[vm.PREVRANDAO] && *b.Random != (common.Hash{})) ||
+		(c.observed[vm.TIMESTAMP] && c.time != b.Time) ||
+		(c.observed[vm.GASLIMIT] && c.gasLimit != b.GasLimit) ||
+		(c.observed[vm.SLOTNUM] && c.slot != b.SlotNum) {
+		return false
+	}
+	for n, hash := range c.hashes {
+		if b.GetHash(n) != hash {
+			return false
+		}
+	}
+	return true
+}
+
+func recordCall(st *stateTransition, db *state.StateDB, gas vm.GasBudget, value *uint256.Int) ([]byte, vm.GasBudget, *callEffects, error) {
+	record := newCallRecord(db)
+	st.evm.StateDB = record
+	ret, out, err := st.evm.Call(st.msg.From, st.to(), st.msg.Data, gas, value)
+	st.evm.StateDB = db
+	return ret, out, record.finish(), err
+}
+
+func (c *prewarmedCall) call(st *stateTransition, gas vm.GasBudget, value *uint256.Int) ([]byte, vm.GasBudget, error) {
+	db, ok := st.state.(*state.StateDB)
+	if !ok {
+		return st.evm.Call(st.msg.From, st.to(), st.msg.Data, gas, value)
+	}
+	if c.effects == nil {
+		// Only a private, unpublished candidate enters recording mode.
+		ret, out, effects, err := recordCall(st, db, gas, value)
+		if err == nil && len(ret) <= prewarmMaxReturn {
+			c.in, c.out, c.ret = gas, out, bytes.Clone(ret)
+			c.effects = effects
+		}
+		return ret, out, err
+	}
+	start := time.Now()
+	valid := c.matchesContext(st, gas)
+	if !valid {
+		prewarmContextMiss.Mark(1)
+	} else if !c.effects.matches(db, c.root) {
+		// The probe may have touched a key the native call never reads.
+		// A StateDB error is sticky, even if the probe was a miss.
+		if db.Error() != nil {
+			c.owner.probeFailed.Store(true)
+		}
+		prewarmStateMiss.Mark(1)
+		valid = false
+	}
+	prewarmValidationTime.UpdateSince(start)
+	if !valid {
+		c.owner.misses.Add(1)
+		return st.evm.Call(st.msg.From, st.to(), st.msg.Data, gas, value)
+	}
+	start = time.Now()
+	if c.owner.shadow {
+		// Always use the native result. Compare the entire ordered set of
+		// operations in addition to the gas budget and return bytes.
+		ret, out, effects, err := recordCall(st, db, gas, value)
+		prewarmShadowTime.UpdateSince(start)
+		if err != nil || out != c.out || !bytes.Equal(ret, c.ret) || !reflect.DeepEqual(effects, c.effects) {
+			prewarmDiverged.Mark(1)
+			c.owner.disabled.Store(true)
+			log.Error("Pending transaction prediction diverged, disabling cache", "tx", c.hash)
+		} else {
+			c.owner.shadowHits.Add(1)
+			prewarmShadowHit.Mark(1)
+		}
+		return ret, out, err
+	}
+	c.effects.replay(db, c.rules.IsAmsterdam)
+	ret := bytes.Clone(c.ret)
+	prewarmReplayTime.UpdateSince(start)
+	c.owner.hits.Add(1)
+	prewarmReplayed.Mark(1)
+	return ret, c.out, nil
+}
