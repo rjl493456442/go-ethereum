@@ -17,378 +17,281 @@
 package core
 
 import (
-	"context"
+	"bytes"
+	"errors"
 	"math/big"
+	"strings"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/internal/syncx"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/ethereum/go-ethereum/rlp"
-	"github.com/ethereum/go-ethereum/trie"
 )
 
-var (
-	writeTestKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-	writeTestAddr   = crypto.PubkeyToAddress(writeTestKey.PublicKey)
-)
+// deferredWriteTestDB pauses the target block's batch before it reaches disk.
+type deferredWriteTestDB struct {
+	ethdb.Database
+	bodyKey []byte
+	started chan struct{}
+	release chan struct{}
+}
 
-// newWriteTestChain opens a chain on db and generates n blocks with a transfer each.
-func newWriteTestChain(t *testing.T, n int, db ethdb.Database, config *BlockChainConfig) (*BlockChain, *Genesis, []*types.Block, ethdb.Database) {
-	t.Helper()
-
-	gspec := &Genesis{
-		Config:  params.MergedTestChainConfig,
-		Alloc:   withSystemContracts(types.GenesisAlloc{writeTestAddr: {Balance: big.NewInt(params.Ether)}}),
-		BaseFee: big.NewInt(params.InitialBaseFee),
+func newDeferredWriteTestDB(block *types.Block) *deferredWriteTestDB {
+	db := &deferredWriteTestDB{
+		Database: rawdb.NewMemoryDatabase(),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
 	}
-	genDb, blocks, _ := GenerateChainWithGenesis(gspec, beacon.New(ethash.NewFaker()), n, func(i int, gen *BlockGen) {
-		gen.AddTx(writeTestTx(gspec.Config, gen, common.Address{0x01}))
-	})
-	chain, err := NewBlockChain(db, gspec, beacon.New(ethash.NewFaker()), config)
-	if err != nil {
-		t.Fatalf("failed to create chain: %v", err)
+	// Let rawdb derive the body key without writing the batch.
+	batch := ethdb.HookedBatch{
+		Batch: db.Database.NewBatch(),
+		OnPut: func(key, _ []byte) {
+			db.bodyKey = bytes.Clone(key)
+		},
 	}
-	// The generator database is handed back for building side blocks
-	return chain, gspec, blocks, genDb
+	defer batch.Close()
+	rawdb.WriteBodyRLP(batch, block.Hash(), block.NumberU64(), nil)
+	return db
 }
 
-func writeTestTx(config *params.ChainConfig, gen *BlockGen, to common.Address) *types.Transaction {
-	tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(writeTestAddr), to, big.NewInt(1), params.TxGas, gen.header.BaseFee, nil), types.LatestSigner(config), writeTestKey)
-	if err != nil {
-		panic(err)
-	}
-	return tx
-}
-
-type writeStep struct {
-	step  string
-	block common.Hash
-}
-
-// writeProbe reports the steps of the chain writer and holds the ones asked for.
-type writeProbe struct {
-	steps chan writeStep
-
-	lock  sync.Mutex
-	holds map[writeStep]chan struct{}
-}
-
-func newWriteProbe(chain *BlockChain) *writeProbe {
-	p := &writeProbe{
-		steps: make(chan writeStep, 1024),
-		holds: make(map[writeStep]chan struct{}),
-	}
-	chain.SetWriteHookForTesting(func(step string, block *types.Block) {
-		s := writeStep{step: step}
-		if block != nil {
-			s.block = block.Hash()
-		}
-		p.lock.Lock()
-		hold := p.holds[s]
-		p.lock.Unlock()
-
-		p.steps <- s
-		if hold != nil {
-			<-hold
-		}
-	})
-	return p
-}
-
-// hold makes the writer wait before the step for the block until release.
-func (p *writeProbe) hold(step string, block *types.Block) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-	p.holds[writeStep{step, block.Hash()}] = make(chan struct{})
-}
-
-// release lets every held step go on.
-func (p *writeProbe) release() {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	for key, hold := range p.holds {
-		close(hold)
-		delete(p.holds, key)
-	}
-}
-
-// wait blocks until the writer reaches the step for the block, zero for no block.
-func (p *writeProbe) wait(t *testing.T, step string, block common.Hash) {
-	t.Helper()
-
-	// The timeout only turns a hang into a failure
-	timeout := time.After(time.Minute)
-	for {
-		select {
-		case s := <-p.steps:
-			if s.step == step && s.block == block {
-				return
+func (db *deferredWriteTestDB) NewBatch() ethdb.Batch {
+	return ethdb.HookedBatch{
+		Batch: db.Database.NewBatch(),
+		OnPut: func(key, _ []byte) {
+			if bytes.Equal(key, db.bodyKey) {
+				close(db.started)
+				<-db.release
 			}
-		case <-timeout:
-			t.Fatalf("chain writer never reached step %q", step)
-		}
+		},
 	}
 }
 
-// queueBlock hands the block to the chain writer and queues it as the head.
-func queueBlock(t *testing.T, chain *BlockChain, block *types.Block) {
-	t.Helper()
+func TestDeferredBlockWrite(t *testing.T) {
+	// The shared sender cacher outlives the test, so start it outside the bubble.
+	SenderCacher()
 
-	if _, err := chain.InsertBlockWithoutSetHead(context.Background(), block, false); err != nil {
-		t.Fatalf("failed to insert block: %v", err)
-	}
-	if !chain.QueueHead(block) {
-		t.Fatal("head update not queued")
-	}
-}
-
-// waitsForWrites runs fn and checks that it only returns once the held write is released.
-func waitsForWrites(t *testing.T, probe *writeProbe, fn func() error) error {
-	t.Helper()
-
-	done := make(chan error, 1)
-	go func() { done <- fn() }()
-
-	// It drains the writer first, so it can't return while the write is held
-	probe.wait(t, "drain", common.Hash{})
-	select {
-	case <-done:
-		t.Fatal("returned before the queued writes landed")
-	default:
-	}
-	probe.release()
-	return <-done
-}
-
-// checkBlockReadable checks that the block and all its parts read back through the chain.
-func checkBlockReadable(t *testing.T, chain *BlockChain, block *types.Block) {
-	t.Helper()
-
-	hash, number := block.Hash(), block.NumberU64()
-	if got := chain.GetBlockByHash(hash); got == nil || got.Hash() != hash || chain.GetBlock(hash, number) == nil {
-		t.Fatalf("block #%d missing", number)
-	}
-	if got := chain.GetHeaderByHash(hash); got == nil || got.Hash() != hash || chain.GetHeader(hash, number) == nil {
-		t.Fatalf("header #%d missing", number)
-	}
-	if n := chain.GetBlockNumber(hash); n == nil || *n != number || !chain.HasHeader(hash, number) || !chain.HasBlock(hash, number) || !chain.HasFastBlock(hash, number) {
-		t.Fatalf("block #%d reported missing", number)
-	}
-	if !chain.HasState(block.Root()) || !chain.HasBlockAndState(hash, number) {
-		t.Fatalf("state of block #%d reported missing", number)
-	}
-	var body types.Body
-	if got := chain.GetBody(hash); got == nil || types.DeriveSha(types.Transactions(got.Transactions), trie.NewStackTrie(nil)) != block.TxHash() {
-		t.Fatalf("body of block #%d missing", number)
-	}
-	if err := rlp.DecodeBytes(chain.GetBodyRLP(hash), &body); err != nil || len(body.Transactions) != len(block.Transactions()) {
-		t.Fatalf("body rlp of block #%d missing: %v", number, err)
-	}
-	receipts := chain.GetReceiptsByHash(hash)
-	if len(receipts) != len(block.Transactions()) || types.DeriveSha(receipts, trie.NewStackTrie(nil)) != block.ReceiptHash() {
-		t.Fatalf("receipts of block #%d don't match the header", number)
-	}
-	// Log filters turn missing logs into an error, so there's an entry per transaction
-	logs := chain.GetLogs(hash, number)
-	if logs == nil || len(logs) != len(receipts) || len(chain.GetRawReceipts(hash, number)) != len(receipts) || len(chain.GetReceiptsRLP(hash)) == 0 {
-		t.Fatalf("raw receipts or logs of block #%d missing", number)
-	}
-	for i, receipt := range receipts {
-		if receipt.TxHash != block.Transactions()[i].Hash() || receipt.BlockHash != hash || receipt.GasUsed == 0 || len(logs[i]) != len(receipt.Logs) {
-			t.Fatalf("receipt %d of block #%d misses derived fields or logs", i, number)
-		}
-	}
-}
-
-// checkHeadReadable checks that the block reads back as the chain head, by number and through its transactions.
-func checkHeadReadable(t *testing.T, chain *BlockChain, block *types.Block) {
-	t.Helper()
-
-	hash, number := block.Hash(), block.NumberU64()
-	if chain.CurrentBlock().Hash() != hash || chain.CurrentHeader().Hash() != hash || chain.CurrentSnapBlock().Hash() != hash {
-		t.Fatalf("block #%d not the current head", number)
-	}
-	header, got := chain.GetHeaderByNumber(number), chain.GetBlockByNumber(number)
-	if chain.GetCanonicalHash(number) != hash || header == nil || header.Hash() != hash || got == nil || got.Hash() != hash {
-		t.Fatalf("block #%d not canonical", number)
-	}
-	// Peers syncing down from the head get it along with its parent
-	var head, parent types.Header
-	headers := chain.GetHeadersFrom(number, 2)
-	if len(headers) != 2 || rlp.DecodeBytes(headers[0], &head) != nil || head.Hash() != hash || rlp.DecodeBytes(headers[1], &parent) != nil || parent.Hash() != block.ParentHash() {
-		t.Fatalf("headers down from #%d served wrong", number)
-	}
-	for i, tx := range block.Transactions() {
-		lookup, found := chain.GetCanonicalTransaction(tx.Hash())
-		if found == nil || lookup.BlockHash != hash || lookup.BlockIndex != number || lookup.Index != uint64(i) {
-			t.Fatalf("tx %d of block #%d not found", i, number)
-		}
-		if receipt, err := chain.GetCanonicalReceipt(found, hash, number, uint64(i)); err != nil || receipt.TxHash != tx.Hash() || receipt.BlockHash != hash {
-			t.Fatalf("receipt of tx %d in block #%d missing: %v", i, number, err)
-		}
-	}
-}
-
-// Tests that a queued block and head read back from memory while each step of
-// their write is held, and from disk once it lands. The head markers reach disk
-// after the block data, and the head event goes out after the markers.
-func TestDeferredWriteServesQueuedBlock(t *testing.T) {
-	for _, step := range []string{"state", "persist", "head"} {
-		t.Run(step, func(t *testing.T) { testDeferredWriteServesQueuedBlock(t, step) })
-	}
-}
-
-func testDeferredWriteServesQueuedBlock(t *testing.T, step string) {
-	db := rawdb.NewMemoryDatabase()
-	chain, _, blocks, _ := newWriteTestChain(t, 3, db, DefaultConfig().WithStateScheme(rawdb.PathScheme))
-	defer chain.Stop()
-
-	if _, err := chain.InsertChain(blocks[:2]); err != nil {
-		t.Fatalf("failed to insert chain: %v", err)
-	}
-	block, hash, number := blocks[2], blocks[2].Hash(), blocks[2].NumberU64()
-	probe := newWriteProbe(chain)
-	probe.hold(step, block)
-	defer probe.release()
-
-	// Sending blocks until every subscriber took the event. The first channel
-	// tells the event fired, the second keeps the writer in the send while the
-	// disk is checked.
-	fired, held := make(chan ChainHeadEvent), make(chan ChainHeadEvent)
-	defer chain.SubscribeChainHeadEvent(fired).Unsubscribe()
-	defer chain.SubscribeChainHeadEvent(held).Unsubscribe()
-
-	queueBlock(t, chain, block)
-	probe.wait(t, step, hash)
-
-	// The head markers aren't on disk yet. The block data is only there once
-	// the head step runs, so the markers never point at a missing block.
-	if rawdb.ReadHeadBlockHash(db) != blocks[1].Hash() || rawdb.ReadCanonicalHash(db, number) != (common.Hash{}) {
-		t.Fatal("head markers on disk while the write is held")
-	}
-	if (rawdb.ReadBlock(db, hash, number) != nil) != (step == "head") {
-		t.Fatal("block data on disk at the wrong step")
-	}
-	checkBlockReadable(t, chain, block)
-	checkHeadReadable(t, chain, block)
-
-	// The event goes out once the markers and lookups of the head are on disk
-	probe.release()
-	select {
-	case <-fired:
-	case <-time.After(time.Minute):
-		t.Fatal("no head event")
-	}
-	if rawdb.ReadHeadBlockHash(db) != hash || rawdb.ReadTxLookupEntry(db, block.Transactions()[0].Hash()) == nil {
-		t.Fatal("head markers missing at the head event")
-	}
-	// Let the writer finish the send
-	<-held
-
-	// Once the write lands the same reads come from disk
-	chain.WaitWrites()
-	chain.writer.lock.RLock()
-	queued := len(chain.writer.jobs) + len(chain.writer.heads) + len(chain.writer.headTxs)
-	chain.writer.lock.RUnlock()
-	if queued != 0 {
-		t.Fatal("block still served from memory after the write landed")
-	}
-	checkBlockReadable(t, chain, block)
-	checkHeadReadable(t, chain, block)
-}
-
-// Tests that a sibling of the queued head is written synchronously.
-func TestDeferredWriteSiblingHead(t *testing.T) {
-	chain, gspec, blocks, genDb := newWriteTestChain(t, 3, rawdb.NewMemoryDatabase(), DefaultConfig().WithStateScheme(rawdb.PathScheme))
-	defer chain.Stop()
-
-	if _, err := chain.InsertChain(blocks[:2]); err != nil {
-		t.Fatalf("failed to insert chain: %v", err)
-	}
-	side, _ := GenerateChain(gspec.Config, blocks[1], beacon.New(ethash.NewFaker()), genDb, 1, func(i int, gen *BlockGen) {
-		gen.AddTx(writeTestTx(gspec.Config, gen, common.Address{0x02}))
-	})
-	sibling := side[0]
-
-	probe := newWriteProbe(chain)
-	probe.hold("persist", blocks[2])
-	defer probe.release()
-
-	queueBlock(t, chain, blocks[2])
-
-	// The sibling doesn't build on the queued block, so its write waits for the
-	// queued writes, which are held, and then runs synchronously
-	if err := waitsForWrites(t, probe, func() error {
-		_, err := chain.InsertBlockWithoutSetHead(context.Background(), sibling, false)
-		return err
-	}); err != nil {
-		t.Fatalf("failed to insert sibling: %v", err)
-	}
-}
-
-// Tests that a rewind waits for the queued writes before it touches the chain.
-func TestDeferredWriteRewindDrains(t *testing.T) {
-	chain, _, blocks, _ := newWriteTestChain(t, 4, rawdb.NewMemoryDatabase(), DefaultConfig().WithStateScheme(rawdb.PathScheme))
-	defer chain.Stop()
-
-	if _, err := chain.InsertChain(blocks[:3]); err != nil {
-		t.Fatalf("failed to insert chain: %v", err)
-	}
-	block := blocks[3]
-	probe := newWriteProbe(chain)
-	probe.hold("persist", block)
-	defer probe.release()
-
-	queueBlock(t, chain, block)
-	if err := waitsForWrites(t, probe, func() error { return chain.SetHead(2) }); err != nil {
-		t.Fatalf("failed to rewind: %v", err)
-	}
-	// The queued head landed first and got rewound, so it didn't come back
-	// after, and the writer forgot the state it wrote last
-	if chain.CurrentBlock().Number.Uint64() != 2 || chain.GetBlockByHash(block.Hash()) != nil || chain.writer.hasState(block.Root()) {
-		t.Fatal("queued head outlived the rewind")
-	}
-}
-
-// Tests that stopping the chain lets the queued writes land before the journal.
-func TestDeferredWriteStopDrains(t *testing.T) {
-	var (
-		db     = rawdb.NewMemoryDatabase()
-		config = DefaultConfig().WithStateScheme(rawdb.PathScheme)
-	)
-	chain, gspec, blocks, _ := newWriteTestChain(t, 3, db, config)
-
-	if _, err := chain.InsertChain(blocks[:2]); err != nil {
-		t.Fatalf("failed to insert chain: %v", err)
-	}
-	block := blocks[2]
-	probe := newWriteProbe(chain)
-	probe.hold("state", block)
-	defer probe.release()
-
-	queueBlock(t, chain, block)
-	waitsForWrites(t, probe, func() error {
-		chain.Stop()
-		return nil
+	// Path-based storage with the Merkle Patricia trie.
+	t.Run("mpt", func(t *testing.T) {
+		testDeferredBlockWrite(t, params.MergedTestChainConfig, DefaultConfig().WithStateScheme(rawdb.PathScheme))
 	})
 
-	// The head and its state made it into the journal
-	reopened, err := NewBlockChain(db, gspec, beacon.New(ethash.NewFaker()), config)
+	// Activate the binary trie at genesis to exercise the same handoff.
+	t.Run("pbt", func(t *testing.T) {
+		config := *params.MergedTestChainConfig
+		config.PBTTime = new(uint64)
+		testDeferredBlockWrite(t, &config, DefaultConfig().WithStateScheme(rawdb.PathScheme))
+	})
+
+	// The hash scheme runs trie GC in the writer.
+	t.Run("hash", func(t *testing.T) {
+		testDeferredBlockWrite(t, params.MergedTestChainConfig, DefaultConfig().WithStateScheme(rawdb.HashScheme))
+	})
+
+	// Archive writes also flush the trie before signaling completion.
+	t.Run("hash archive", func(t *testing.T) {
+		cfg := DefaultConfig().WithStateScheme(rawdb.HashScheme).WithArchive(true)
+		testDeferredBlockWrite(t, params.MergedTestChainConfig, cfg)
+	})
+}
+
+func testDeferredBlockWrite(t *testing.T, config *params.ChainConfig, blockchainConfig *BlockChainConfig) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			engine = beacon.New(ethash.NewFaker())
+			gspec  = &Genesis{
+				Config:  config,
+				Alloc:   senderAlloc(SystemContractAllocs()),
+				BaseFee: big.NewInt(params.InitialBaseFee),
+			}
+		)
+		generated, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(_ int, gen *BlockGen) {
+			tx := types.MustSignNewTx(senderKey, gen.Signer(), &types.LegacyTx{
+				To:       &common.Address{1},
+				Value:    big.NewInt(1),
+				Gas:      params.TxGas,
+				GasPrice: gen.BaseFee(),
+			})
+			gen.AddTx(tx)
+		})
+		defer generated.Close()
+
+		var (
+			block   = blocks[0]
+			hash    = block.Hash()
+			db      = newDeferredWriteTestDB(block)
+			release = sync.OnceFunc(func() { close(db.release) })
+		)
+		defer db.Close()
+		chain, err := NewBlockChain(db, gspec, engine, blockchainConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer chain.Stop()
+		defer release() // Unblock the writer before stopping the chain on failure.
+
+		if scheme := chain.triedb.Scheme(); scheme != blockchainConfig.StateScheme {
+			t.Fatalf("state scheme is %q, want %q", scheme, blockchainConfig.StateScheme)
+		}
+
+		// Payload insertion returns while the block batch is still blocked.
+		imported := make(chan error, 1)
+		go func() { imported <- chain.InsertBlockWithoutSetHeadDeferred(t.Context(), block) }()
+		synctest.Wait()
+		select {
+		case err := <-imported:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("payload insertion waited for the block batch")
+		}
+		select {
+		case <-db.started:
+		default:
+			t.Fatal("background writer did not reach the block batch")
+		}
+		if chain.GetBlockByHash(hash) != nil {
+			t.Fatal("block is visible before its batch is written")
+		}
+
+		// Only the block being written and its canonicalization need to wait.
+		var (
+			written   = make(chan error, 1)
+			canonical = make(chan error, 1)
+			events    = make(chan ChainHeadEvent, 1)
+		)
+		sub := chain.SubscribeChainHeadEvent(events)
+		defer sub.Unsubscribe()
+		go func() { written <- chain.WaitBlockWrite(t.Context(), hash) }()
+		go func() {
+			_, err := chain.SetCanonical(block)
+			canonical <- err
+		}()
+		synctest.Wait()
+		if len(written) != 0 {
+			t.Fatal("WaitBlockWrite returned before the block was written")
+		}
+		if len(canonical) != 0 {
+			t.Fatal("SetCanonical returned before the block was written")
+		}
+		if err := chain.WaitBlockWrite(t.Context(), block.ParentHash()); err != nil {
+			t.Fatalf("unrelated block wait failed: %v", err)
+		}
+		if chain.CurrentBlock().Hash() != block.ParentHash() {
+			t.Fatal("canonical head moved before the block batch was written")
+		}
+
+		// Waiters see the completed block and state as soon as the write finishes.
+		release()
+		if err := <-written; err != nil {
+			t.Fatalf("waiting for block write failed: %v", err)
+		}
+		if !chain.HasBlockAndState(hash, block.NumberU64()) {
+			t.Fatal("missing block or state after WaitBlockWrite")
+		}
+		if blockchainConfig.ArchiveMode && !rawdb.HasLegacyTrieNode(db, block.Root()) {
+			t.Fatal("archive trie root not flushed when the write completed")
+		}
+
+		// SetCanonical persists the head and sends its event before returning.
+		if err := <-canonical; err != nil {
+			t.Fatalf("canonicalization failed: %v", err)
+		}
+		if head := rawdb.ReadHeadBlockHash(db); head != hash {
+			t.Fatalf("head on disk is %x, want %x", head, hash)
+		}
+		select {
+		case event := <-events:
+			if event.Header.Hash() != hash {
+				t.Fatalf("unexpected head event: %x", event.Header.Hash())
+			}
+		default:
+			t.Fatal("canonicalization returned before sending the head event")
+		}
+
+		// Re-importing a known canonical block leaves no write for the caller.
+		chain.chainmu.MustLock()
+		defer chain.chainmu.Unlock()
+		result, err := chain.insertChain(t.Context(), types.Blocks{block}, insertOptions{deferWrite: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.write != nil {
+			t.Fatal("unexpected deferred write for a known block")
+		}
+		if result.index != 1 {
+			t.Fatalf("iterator index after skipping the known block is %d, want 1", result.index)
+		}
+	})
+}
+
+func TestDeferredBlockWriteTrieGC(t *testing.T) {
+	// Fill the in-memory window so the next hash-based write can flush a trie.
+	engine := ethash.NewFaker()
+	db, genesis, chain, err := newCanonical(engine, state.TriesInMemory, true, rawdb.HashScheme)
 	if err != nil {
-		t.Fatalf("failed to reopen chain: %v", err)
+		t.Fatal(err)
 	}
-	defer reopened.Stop()
+	defer db.Close()
+	defer chain.Stop()
 
-	if head := reopened.CurrentBlock(); head.Hash() != block.Hash() || !reopened.HasState(block.Root()) {
-		t.Fatalf("reopened at #%d, want #%d with its state", head.Number, block.NumberU64())
+	parent := chain.GetBlockByNumber(state.TriesInMemory)
+	blocks, _ := GenerateChain(genesis.Config, parent, engine, db, 1, nil)
+	chain.SetTrieFlushInterval(0)
+	if err := chain.InsertBlockWithoutSetHeadDeferred(t.Context(), blocks[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := chain.WaitBlockWrite(t.Context(), blocks[0].Hash()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The flush resets the old counter. This block starts the next interval.
+	if chain.lastWrite != 1 {
+		t.Fatalf("flushed block %d, want 1", chain.lastWrite)
+	}
+	if chain.gcproc == 0 {
+		t.Fatal("current block processing time lost during trie flush")
+	}
+}
+
+func TestDeferredBlockWriteFailure(t *testing.T) {
+	chain := &BlockChain{
+		cfg:     DefaultConfig(),
+		chainmu: syncx.NewClosableMutex(),
+	}
+	var (
+		block   = types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
+		other   = types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2)})
+		pending = newPendingBlockWrite(block)
+		cause   = errors.New("state commit failed")
+	)
+	chain.chainmu.MustLock()
+	chain.pendingWrite.Store(pending)
+	chain.finishBlockWrite(func() error { return cause }, pending)
+
+	// A retry of the failed block receives the original error.
+	if err := chain.InsertBlockWithoutSetHeadDeferred(t.Context(), block); !errors.Is(err, cause) {
+		t.Fatalf("retry error is %v, want %v", err, cause)
+	}
+
+	// A different block reports that its import was blocked.
+	err := chain.InsertBlockWithoutSetHeadDeferred(t.Context(), other)
+	if !errors.Is(err, ErrDeferredBlockWrite) {
+		t.Fatalf("import error is %v, want %v", err, ErrDeferredBlockWrite)
+	}
+	if errors.Is(err, cause) {
+		t.Fatalf("import error contains the previous block's commit error: %v", err)
+	}
+	if !strings.Contains(err.Error(), block.Hash().Hex()) || !strings.Contains(err.Error(), other.Hash().Hex()) {
+		t.Fatalf("import error should identify both blocks: %v", err)
 	}
 }
