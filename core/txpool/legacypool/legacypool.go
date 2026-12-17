@@ -232,6 +232,7 @@ type LegacyPool struct {
 	chain       BlockChain
 	gasTip      atomic.Pointer[uint256.Int]
 	txFeed      event.Feed
+	onAdmission func(common.Hash)
 	signer      types.Signer
 	mu          sync.RWMutex
 
@@ -288,6 +289,13 @@ func New(config Config, chain BlockChain) *LegacyPool {
 	pool.priced = newPricedList(pool.all)
 
 	return pool
+}
+
+// SetAdmissionHook registers a callback for accepted transactions, including
+// queued ones and replacements. Set it before Init. The callback runs under
+// the pool lock and must not call back into the pool.
+func (pool *LegacyPool) SetAdmissionHook(hook func(common.Hash)) {
+	pool.onAdmission = hook
 }
 
 // Filter returns whether the given transaction can be consumed by the legacy
@@ -936,6 +944,9 @@ func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error) *ac
 		replaced, err := pool.add(tx)
 		errs[i] = err
 		if err == nil {
+			if pool.onAdmission != nil {
+				pool.onAdmission(tx.Hash())
+			}
 			if !replaced {
 				dirty.addTx(tx)
 			}

@@ -736,11 +736,20 @@ func TestOpenDrops(t *testing.T) {
 		blobfee: uint256.NewInt(params.BlobTxMinBlobGasprice),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	var (
+		pool     = New(Config{Datadir: storage}, chain, nil)
+		admitted = make(map[common.Hash]struct{})
+	)
+	pool.SetAdmissionHook(func(hash common.Hash) { admitted[hash] = struct{}{} })
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
 	defer pool.Close()
+
+	// Only surviving transactions should be reported during startup.
+	if !reflect.DeepEqual(admitted, valids) {
+		t.Errorf("restored hashes %v, want %v", admitted, valids)
+	}
 
 	// Verify that the malformed (case 1), badly signed (case 2) and gapped (case
 	// 3) txs have been deleted from the pool
@@ -1934,7 +1943,11 @@ func TestAdd(t *testing.T) {
 			blobfee: uint256.NewInt(1),
 			statedb: statedb,
 		}
-		pool := New(Config{Datadir: storage}, chain, nil)
+		var (
+			pool     = New(Config{Datadir: storage}, chain, nil)
+			admitted []common.Hash
+		)
+		pool.SetAdmissionHook(func(hash common.Hash) { admitted = append(admitted, hash) })
 		if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 			t.Fatalf("test %d: failed to create blob pool: %v", i, err)
 		}
@@ -1942,11 +1955,16 @@ func TestAdd(t *testing.T) {
 
 		// Add each transaction one by one, verifying the pool internals in between
 		for j, add := range tt.adds {
+			admitted = admitted[:0]
 			signed, _ := types.SignNewTx(keys[add.from], types.LatestSigner(params.MainnetChainConfig), add.tx)
 			if errs := pool.Add([]*types.Transaction{signed}, true); !errors.Is(errs[0], add.err) {
 				t.Errorf("test %d, tx %d: adding transaction error mismatch: have %v, want %v", i, j, errs[0], add.err)
 			}
 			if add.err == nil {
+				// Include gapped transactions immediately and never report promotions twice.
+				if !slices.Equal(admitted, []common.Hash{signed.Hash()}) {
+					t.Errorf("test %d, tx %d: admitted %v, want %v", i, j, admitted, signed.Hash())
+				}
 				// first check if tx is in the pool (reorder queue or pending)
 				if !pool.Has(signed.Hash()) {
 					t.Errorf("test %d, tx %d: added transaction not found in pool", i, j)
@@ -1962,6 +1980,8 @@ func TestAdd(t *testing.T) {
 							i, j, size, signed.Size())
 					}
 				}
+			} else if len(admitted) > 0 {
+				t.Errorf("test %d, tx %d: unexpected admission %v after rejection", i, j, admitted)
 			}
 			if add.check != nil {
 				if !add.check(pool, signed) {

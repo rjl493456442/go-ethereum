@@ -17,6 +17,7 @@
 package core
 
 import (
+	"fmt"
 	"math"
 	"time"
 
@@ -54,15 +55,40 @@ func newPayloadPrewarm(cache *TxPrewarmer, count int) *payloadPrewarm {
 // txPrewarm keeps per-execution observations separate from the shared entry.
 // A nil entry still needs timing so misses contribute to the denominator.
 type txPrewarm struct {
-	entry      *prewarmedCall
-	outcome    prewarmOutcome
-	execution  time.Duration
-	validation time.Duration
-	replay     time.Duration
+	entry        *prewarmedCall
+	outcome      prewarmOutcome
+	absentReason prewarmAbsentReason // Only for prewarmNoEntry
+	execution    time.Duration
+	validation   time.Duration
+	replay       time.Duration
+}
+
+// All percentages use the full block as the denominator.
+type prewarmAbsentStats struct {
+	Txs     int           `json:"txs"`
+	TxPct   float64       `json:"txPct"`
+	Gas     uint64        `json:"gas"`
+	GasPct  float64       `json:"gasPct"`
+	Time    time.Duration `json:"timeNs"`
+	TimePct float64       `json:"timePct"`
+}
+
+func (s prewarmAbsentStats) TerminalString() string {
+	if s.Txs == 0 {
+		return "0"
+	}
+	return fmt.Sprintf("%dtx(%.2f%%)/%dgas(%.2f%%)/%s(%.2f%%)",
+		s.Txs, s.TxPct, s.Gas, s.GasPct, common.PrettyDuration(s.Time), s.TimePct)
+}
+
+// Format keeps logfmt compact. A String method would also flatten JSON logs.
+func (s prewarmAbsentStats) Format(f fmt.State, _ rune) {
+	fmt.Fprint(f, s.TerminalString())
 }
 
 type prewarmSummary struct {
 	cached, hits, absent, late       int
+	reasons                          [absentReasonCount]prewarmAbsentStats
 	contextMiss, stateMiss, diverged int
 	skipped                          int
 	hitGas, totalGas                 uint64
@@ -93,6 +119,10 @@ func (p *payloadPrewarm) summary(receipts types.Receipts) prewarmSummary {
 			s.hitTime += tx.execution
 		case prewarmNoEntry:
 			s.absent++
+			reason := &s.reasons[tx.absentReason]
+			reason.Txs++
+			reason.Gas += gas
+			reason.Time += tx.execution
 		case prewarmTooLate:
 			s.late++
 		case prewarmContextChanged:
@@ -104,6 +134,16 @@ func (p *payloadPrewarm) summary(receipts types.Receipts) prewarmSummary {
 		case prewarmSkipped:
 			s.skipped++
 		}
+	}
+
+	for i := range s.reasons {
+		reason := &s.reasons[i]
+		if reason.Txs == 0 {
+			continue
+		}
+		reason.TxPct = prewarmPercent(reason.Txs, len(p.txs))
+		reason.GasPct = prewarmPercent(reason.Gas, s.totalGas)
+		reason.TimePct = prewarmPercent(reason.Time, s.totalTime)
 	}
 	return s
 }
@@ -136,5 +176,12 @@ func (p *payloadPrewarm) report(block *types.Block, receipts types.Receipts) {
 		"timeHitRate", prewarmPercent(s.hitTime, s.totalTime), "timeEstimated", !p.cache.shadow,
 		"hitGas", s.hitGas, "totalGas", s.totalGas,
 		"hitTime", common.PrettyDuration(s.hitTime), "totalTime", common.PrettyDuration(s.totalTime),
-		"validation", common.PrettyDuration(s.validation), "replay", common.PrettyDuration(s.replay))
+		"validation", common.PrettyDuration(s.validation), "replay", common.PrettyDuration(s.replay),
+		"unseen", s.reasons[absentUnseen],
+		"unsupported", s.reasons[absentUnsupported],
+		"nonceBlocked", s.reasons[absentNonceBlocked],
+		"notScheduled", s.reasons[absentNotScheduled],
+		"inflight", s.reasons[absentInflight],
+		"executionFailed", s.reasons[absentExecutionFailed],
+		"notCacheable", s.reasons[absentNotCacheable])
 }

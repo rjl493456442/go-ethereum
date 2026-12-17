@@ -329,6 +329,10 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		config.BlobPool.Datadir = stack.ResolvePath(config.BlobPool.Datadir)
 	}
 	eth.blobTxPool = blobpool.New(config.BlobPool, eth.blockchain, legacyPool.HasPendingAuth)
+	if warmer := eth.blockchain.TxPrewarmer(); warmer != nil {
+		legacyPool.SetAdmissionHook(warmer.ObserveTransaction)
+		eth.blobTxPool.SetAdmissionHook(warmer.ObserveTransaction)
+	}
 
 	eth.txPool, err = txpool.New(config.TxPool.PriceLimit, eth.blockchain, []txpool.SubPool{legacyPool, eth.blobTxPool})
 	if err != nil {

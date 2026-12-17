@@ -131,7 +131,7 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 		}
 		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 		if p.prewarmer != nil {
-			msg.prewarm = p.prewarmer.lookup(ctx, i, header.ParentHash, tx, evm, statedb)
+			msg.prewarm = p.prewarmer.lookup(ctx, i, header.ParentHash, tx, msg.From, evm, statedb)
 		}
 		receipt, bal, err := applyTransactionWithEVM(ctx, msg, gp, statedb, blockNumber, blockHash, context.Time, tx, evm, eagerBloom)
 		if err != nil {

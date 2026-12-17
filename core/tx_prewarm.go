@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -78,11 +79,20 @@ type TxPrewarmer struct {
 	size    uint64
 	active  map[*vm.EVM]struct{}
 
+	seen     lru.BasicLRU[common.Hash, time.Time] // Local admissions across heads
+	attempts map[common.Hash]*prewarmAttempt      // Only for the current parent
+	pausedAt time.Time
+
 	hits, misses, shadowHits atomic.Uint64
 }
 
 func newTxPrewarmer(chain *BlockChain, shadow bool) *TxPrewarmer {
-	return &TxPrewarmer{chain: chain, shadow: shadow, active: make(map[*vm.EVM]struct{})}
+	return &TxPrewarmer{
+		chain:  chain,
+		shadow: shadow,
+		active: make(map[*vm.EVM]struct{}),
+		seen:   lru.NewBasicLRU[common.Hash, time.Time](prewarmSeenLimit),
+	}
 }
 
 // TxPrewarmer returns the local pending transaction cache, or nil if disabled.
@@ -97,6 +107,7 @@ func (w *TxPrewarmer) Reset(parent *types.Header) {
 	}
 	w.parent = parent.Hash()
 	w.entries = make(map[common.Hash]*prewarmedCall)
+	w.attempts = make(map[common.Hash]*prewarmAttempt)
 	w.size = 0
 }
 
@@ -108,6 +119,7 @@ func (w *TxPrewarmer) Busy() bool { return w.busy.Load() }
 func (w *TxPrewarmer) pause() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.pausedAt = time.Now()
 	w.busy.Store(true)
 	w.probeFailed.Store(false)
 	for evm := range w.active {
@@ -128,18 +140,36 @@ func prewarmSupported(cfg vm.Config) bool {
 // Prewarm executes one transaction on a fresh view of the parent. The next
 // slot and its beneficiary are guesses, never inputs trusted by the importer.
 func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *types.Transaction) {
-	if ctx.Err() != nil || w.disabled.Load() || !TxPrewarmCandidate(tx) || parent.BaseFee == nil || !prewarmSupported(w.chain.cfg.VmConfig) {
+	if ctx.Err() != nil || w.disabled.Load() {
 		return
 	}
-	parentHash, hash := parent.Hash(), tx.Hash()
-	w.mu.RLock()
-	skip := w.Busy() || parentHash != w.parent || w.entries[hash] != nil || w.size >= prewarmCacheBytes
-	w.mu.RUnlock()
-	if skip {
+	var (
+		parentHash = parent.Hash()
+		hash       = tx.Hash()
+	)
+	attempt := w.startAttempt(parentHash, hash)
+	if attempt == nil {
 		return
+	}
+
+	if reason := w.prewarm(ctx, parent, parentHash, tx); reason != prewarmPublished {
+		w.mu.Lock()
+		attempt.finished = time.Now()
+		attempt.reason = reason
+		w.mu.Unlock()
+	}
+}
+
+// prewarm returns prewarmPublished or the reason the transaction was not cached.
+func (w *TxPrewarmer) prewarm(ctx context.Context, parent *types.Header, parentHash common.Hash, tx *types.Transaction) prewarmAbsentReason {
+	if !TxPrewarmCandidate(tx) || parent.BaseFee == nil || !prewarmSupported(w.chain.cfg.VmConfig) {
+		return absentUnsupported
 	}
 	defer prewarmBackgroundTime.UpdateSince(time.Now())
-	config := w.chain.Config()
+	var (
+		config = w.chain.Config()
+		hash   = tx.Hash()
+	)
 	header := &types.Header{
 		ParentHash: parentHash,
 		Number:     new(big.Int).Add(parent.Number, common.Big1),
@@ -149,7 +179,7 @@ func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *typ
 		BaseFee:    eip1559.CalcBaseFee(config, parent),
 	}
 	if !config.IsShanghai(header.Number, header.Time) {
-		return
+		return absentUnsupported
 	}
 	if config.IsCancun(header.Number, header.Time) {
 		excess := eip4844.CalcExcessBlobGas(config, parent, header.Time)
@@ -161,11 +191,25 @@ func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *typ
 	}
 	msg, err := TransactionToMessage(tx, types.MakeSigner(config, header.Number, header.Time), header.BaseFee)
 	if err != nil {
-		return
+		return absentExecutionFailed
 	}
 	db, err := w.chain.StateAtForkBoundary(parent, header)
-	if err != nil || db.GetNonce(msg.From) != msg.Nonce || db.GetCodeSize(msg.From) != 0 || db.GetCodeSize(*msg.To) == 0 || db.Error() != nil {
-		return
+	if err != nil {
+		return absentExecutionFailed
+	}
+	nonce := db.GetNonce(msg.From)
+	if db.Error() != nil {
+		return absentExecutionFailed
+	}
+	if nonce != msg.Nonce {
+		return absentNonceBlocked
+	}
+	unsupported := db.GetCodeSize(msg.From) != 0 || db.GetCodeSize(*msg.To) == 0
+	if db.Error() != nil {
+		return absentExecutionFailed
+	}
+	if unsupported {
+		return absentUnsupported
 	}
 	block := NewEVMBlockContext(header, w.chain, &header.Coinbase)
 	entry := &prewarmedCall{
@@ -180,7 +224,7 @@ func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *typ
 	w.mu.Lock()
 	if w.Busy() || w.parent != parentHash || ctx.Err() != nil {
 		w.mu.Unlock()
-		return
+		return absentNotScheduled
 	}
 	w.active[evm] = struct{}{}
 	w.mu.Unlock()
@@ -196,36 +240,52 @@ func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *typ
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.active, evm)
-	if err != nil || result.Failed() || db.Error() != nil || entry.invalid || entry.effects == nil ||
-		evm.Cancelled() || ctx.Err() != nil || w.parent != parentHash || w.Busy() || w.disabled.Load() || w.entries[hash] != nil {
-		return
+	if evm.Cancelled() || ctx.Err() != nil || w.parent != parentHash || w.Busy() || w.disabled.Load() || w.entries[hash] != nil {
+		return absentNotScheduled
+	}
+	if err != nil || result.Failed() || db.Error() != nil {
+		return absentExecutionFailed
+	}
+	if entry.invalid || entry.effects == nil {
+		return absentNotCacheable
 	}
 	// Charge for the entry itself and the bounded set of BLOCKHASH queries.
 	size := 1024 + entry.effects.size() + uint64(len(entry.ret)) + 96*uint64(len(entry.hashes))
 	if size > prewarmCacheBytes-w.size {
-		return
+		return absentNotCacheable
 	}
 	entry.seen, entry.ready = tx.Time(), time.Now()
 	entry.execution = msg.prewarm.execution
 	w.entries[hash] = entry
+	delete(w.attempts, hash)
 	w.size += size
 	prewarmRecorded.Mark(1)
+	return prewarmPublished
 }
 
-func (p *payloadPrewarm) lookup(ctx context.Context, index int, parent common.Hash, tx *types.Transaction, evm *vm.EVM, db *state.StateDB) *txPrewarm {
+func (p *payloadPrewarm) lookup(ctx context.Context, index int, parent common.Hash, tx *types.Transaction, sender common.Address, evm *vm.EVM, db *state.StateDB) *txPrewarm {
 	result := &p.txs[index]
 	if !prewarmSupported(evm.Config) || db.Witness() != nil {
 		return result
 	}
-	entry := p.cache.get(parent, tx.Hash())
+	arrival, ok := prepareStart(ctx)
+	entry, reason := p.cache.lookup(parent, tx, arrival)
 	if entry == nil {
+		// A shadow mismatch can disable lookup partway through a block.
+		if p.cache.disabled.Load() {
+			return result
+		}
+		if reason == absentNotScheduled && db.NonceChanged(sender) {
+			reason = absentNonceBlocked
+		}
 		result.outcome = prewarmNoEntry
+		result.absentReason = reason
 		prewarmAbsent.Mark(1)
 		return result
 	}
 	// The Engine API timestamps the request before decoding it. Exclude
 	// predictions that only finished while the payload was being prepared.
-	if arrival, ok := prepareStart(ctx); ok {
+	if ok {
 		if entry.ready.After(arrival) {
 			result.outcome = prewarmTooLate
 			prewarmLate.Mark(1)
@@ -245,6 +305,10 @@ func (p *payloadPrewarm) lookup(ctx context.Context, index int, parent common.Ha
 func (w *TxPrewarmer) get(parent, hash common.Hash) *prewarmedCall {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	return w.getLocked(parent, hash)
+}
+
+func (w *TxPrewarmer) getLocked(parent, hash common.Hash) *prewarmedCall {
 	if w.parent != parent || w.disabled.Load() {
 		return nil
 	}

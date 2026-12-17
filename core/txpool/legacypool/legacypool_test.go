@@ -504,6 +504,48 @@ func TestInvalidTransactions(t *testing.T) {
 	}
 }
 
+func TestAdmissionHook(t *testing.T) {
+	var (
+		statedb, _ = state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		chain      = newTestBlockChain(params.TestChainConfig, 1000000, statedb, new(event.Feed))
+		pool       = New(testTxPoolConfig, chain)
+		key, _     = crypto.GenerateKey()
+		admitted   []common.Hash
+	)
+	pool.SetAdmissionHook(func(hash common.Hash) { admitted = append(admitted, hash) })
+	if err := pool.Init(testTxPoolConfig.PriceLimit, chain.CurrentBlock(), newReserver()); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	testAddBalance(pool, crypto.PubkeyToAddress(key.PublicKey), big.NewInt(1000000000))
+
+	// Observe both queued hashes, including the one replaced before promotion.
+	var (
+		queued      = transaction(1, 100000, key)
+		replacement = pricedTransaction(1, 100000, big.NewInt(2), key)
+		first       = transaction(0, 100000, key)
+	)
+	for _, err := range pool.Add([]*types.Transaction{queued, replacement}, true) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := []common.Hash{queued.Hash(), replacement.Hash()}; !slices.Equal(admitted, want) {
+		t.Fatalf("admitted %v, want %v", admitted, want)
+	}
+
+	// Neither a rejected replacement nor promotion causes another admission.
+	if err := pool.addRemoteSync(queued); !errors.Is(err, txpool.ErrReplaceUnderpriced) {
+		t.Fatalf("unexpected replacement error: %v", err)
+	}
+	if err := pool.addRemoteSync(first); err != nil {
+		t.Fatal(err)
+	}
+	if want := []common.Hash{queued.Hash(), replacement.Hash(), first.Hash()}; !slices.Equal(admitted, want) {
+		t.Fatalf("admitted %v, want %v", admitted, want)
+	}
+}
+
 func TestQueue(t *testing.T) {
 	t.Parallel()
 

@@ -476,7 +476,7 @@ func (p *StateProcessor) executeTransactionsParallel(ctx context.Context, block 
 				sdb.SetTxContext(tx.Hash(), i, uint32(i+1))
 				evm.SetStateDB(sdb)
 				if p.prewarmer != nil {
-					msg.prewarm = p.prewarmer.lookup(ctx, i, header.ParentHash, tx, evm, sdb)
+					msg.prewarm = p.prewarmer.lookup(ctx, i, header.ParentHash, tx, msg.From, evm, sdb)
 				}
 
 				// A transaction-local gas pool, sized to the block gas limit so

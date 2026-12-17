@@ -357,6 +357,23 @@ func (s *StateDB) GetNonce(addr common.Address) uint64 {
 	return 0
 }
 
+// NonceChanged reports whether a previous transaction changed the sender's
+// nonce. Call before applying the transaction. This never loads parent state.
+func (s *StateDB) NonceChanged(addr common.Address) bool {
+	if r, ok := s.reader.(*ReaderWithBlockLevelAccessList); ok {
+		_, _, _, _, changed, _ := r.lookup.AccountChanges(addr, r.txIndex)
+		return changed
+	}
+	obj := s.stateObjects[addr]
+	if obj == nil {
+		return false
+	}
+	if obj.origin == nil {
+		return obj.Nonce() != 0
+	}
+	return obj.Nonce() != obj.origin.Nonce
+}
+
 // GetStorageRoot retrieves the storage root from the given address or empty
 // if object not found.
 //

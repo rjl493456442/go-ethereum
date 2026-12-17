@@ -618,6 +618,7 @@ type BlobPool struct {
 
 	discoverFeed event.Feed // Event feed to send out new tx events on pool discovery (reorg excluded)
 	insertFeed   event.Feed // Event feed to send out new tx events on pool inclusion (reorg included)
+	onAdmission  func(common.Hash)
 
 	// rlpCache memoizes encoded GetPooledTransactions responses, keyed by
 	// (tx hash, whether full blobs are needed). It is content-addressed: a
@@ -656,6 +657,13 @@ func New(config Config, chain BlockChain, hasPendingAuth func(common.Address) bo
 		gappedSource:   make(map[common.Hash]common.Address),
 		rlpCache:       lru.NewSizeConstrainedCache[rlpCacheKey, []byte](getRLPCacheSize),
 	}
+}
+
+// SetAdmissionHook registers a callback for accepted transactions, including
+// buffered and restored ones. Set it before Init. The callback can run under
+// the pool lock and must not call back into the pool.
+func (p *BlobPool) SetAdmissionHook(hook func(common.Hash)) {
+	p.onAdmission = hook
 }
 
 // Filter returns whether the given transaction can be consumed by the blob pool.
@@ -790,6 +798,12 @@ func (p *BlobPool) Init(gasTip uint64, head *types.Header, reserver txpool.Reser
 	for p.stored > p.config.Datacap || p.blocked > p.blockedCap {
 		p.evict.setBlockedFirst(p.blocked > p.blockedCap)
 		p.drop()
+	}
+	// Report only transactions that survived startup validation and eviction.
+	if p.onAdmission != nil {
+		for hash := range p.lookup.txIndex {
+			p.onAdmission(hash)
+		}
 	}
 	// Update the metrics and return the constructed pool
 	datacapGauge.Update(int64(p.config.Datacap))
@@ -1296,6 +1310,9 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 		// Blindly push all the lost transactions back into the pool
 		for _, tx := range reinject[addr] {
 			if err := p.reinject(addr, tx.Hash()); err == nil {
+				if p.onAdmission != nil {
+					p.onAdmission(tx.Hash())
+				}
 				adds = append(adds, tx.WithoutBlobTxSidecar())
 			}
 		}
@@ -2144,6 +2161,9 @@ func (p *BlobPool) AddPooledTx(ptx *BlobTxForPool) (err error) {
 	}(time.Now())
 
 	announcable, err = p.addLocked(ptx, true)
+	if err == nil && p.onAdmission != nil {
+		p.onAdmission(ptx.Tx.Hash())
+	}
 	return err
 }
 

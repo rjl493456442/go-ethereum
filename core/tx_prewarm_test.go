@@ -215,23 +215,16 @@ func (h prewarmStatsHandler) Handle(ctx context.Context, r slog.Record) error {
 	return h.Handler.Handle(ctx, r)
 }
 
-// importPrewarmBlock returns the single statistics record, or nil if absent.
+// capturePrewarmStats returns the single statistics record, or nil if absent.
 // Keep callers sequential because they temporarily replace the root logger.
-func importPrewarmBlock(t *testing.T, ctx context.Context, bc *BlockChain, block *types.Block, witness bool) map[string]any {
+func capturePrewarmStats(t *testing.T, run func()) map[string]any {
 	t.Helper()
 	var buf bytes.Buffer
 	defer slog.SetDefault(slog.Default())
 	defer log.SetDefault(log.Root())
 	log.SetDefault(log.NewLogger(prewarmStatsHandler{log.JSONHandler(&buf)}))
 
-	got, err := bc.InsertBlockWithoutSetHead(ctx, block, witness)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if (got != nil) != witness {
-		t.Fatalf("got witness %t, want %t", got != nil, witness)
-	}
-
+	run()
 	if buf.Len() == 0 {
 		return nil
 	}
@@ -241,6 +234,19 @@ func importPrewarmBlock(t *testing.T, ctx context.Context, bc *BlockChain, block
 	}
 	t.Log(buf.String())
 	return stats
+}
+
+func importPrewarmBlock(t *testing.T, ctx context.Context, bc *BlockChain, block *types.Block, witness bool) map[string]any {
+	t.Helper()
+	return capturePrewarmStats(t, func() {
+		got, err := bc.InsertBlockWithoutSetHead(ctx, block, witness)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (got != nil) != witness {
+			t.Fatalf("got witness %t, want %t", got != nil, witness)
+		}
+	})
 }
 
 func TestTxPrewarmWeights(t *testing.T) {
@@ -278,6 +284,83 @@ func TestTxPrewarmWeights(t *testing.T) {
 	}
 	if s.validation != 2*time.Millisecond || s.replay != time.Millisecond {
 		t.Fatalf("incorrect overheads: %+v", s)
+	}
+}
+
+func TestTxPrewarmAbsentStatistics(t *testing.T) {
+	// Each reason has distinct gas and time weights. Repeat the unseen
+	// transaction and include one late transaction only in the denominators.
+	var (
+		keys = [...]string{
+			absentUnseen:          "unseen",
+			absentUnsupported:     "unsupported",
+			absentNonceBlocked:    "nonceBlocked",
+			absentNotScheduled:    "notScheduled",
+			absentInflight:        "inflight",
+			absentExecutionFailed: "executionFailed",
+			absentNotCacheable:    "notCacheable",
+		}
+		p        = newPayloadPrewarm(new(TxPrewarmer), 9)
+		receipts = make(types.Receipts, len(p.txs))
+		block    = types.NewBlockWithHeader(&types.Header{Number: common.Big1})
+	)
+	for i := range keys {
+		p.txs[i] = txPrewarm{
+			outcome:      prewarmNoEntry,
+			absentReason: prewarmAbsentReason(i),
+			execution:    time.Duration(7-i) * time.Millisecond,
+		}
+		receipts[i] = &types.Receipt{GasUsed: uint64(i+1) * 1000}
+	}
+	p.txs[7], receipts[7] = p.txs[0], receipts[0]
+	p.txs[8] = txPrewarm{
+		outcome:   prewarmTooLate,
+		execution: 15 * time.Millisecond,
+	}
+	receipts[8] = &types.Receipt{GasUsed: 11_000}
+
+	// The full block totals 9 transactions, 40,000 gas and 50 ms.
+	stats := capturePrewarmStats(t, func() { p.report(block, receipts) })
+	if stats["absent"] != 8.0 || stats["late"] != 1.0 {
+		t.Fatalf("unexpected absent or late counts: %v", stats)
+	}
+	for i, key := range keys {
+		n := 1
+		if key == "unseen" {
+			n = 2
+		}
+		want := map[string]any{
+			"txs":     float64(n),
+			"txPct":   float64(n) * 11.11,
+			"gas":     float64(n*(i+1)) * 1000,
+			"gasPct":  float64(n*(i+1)) * 2.5,
+			"timeNs":  float64(n*(7-i)) * 1e6,
+			"timePct": float64(n*(7-i)) * 2,
+		}
+		if !reflect.DeepEqual(stats[key], want) {
+			t.Errorf("%s = %v, want %v", key, stats[key], want)
+		}
+	}
+
+	// Both text formats use compact labels and abbreviate empty reasons.
+	var (
+		buf    bytes.Buffer
+		unseen = p.summary(receipts).reasons[absentUnseen]
+	)
+	for _, h := range []slog.Handler{log.NewTerminalHandler(&buf, false), log.LogfmtHandler(&buf)} {
+		buf.Reset()
+		log.NewLogger(h).Info("test", "unseen", unseen, "inflight", prewarmAbsentStats{})
+		if !strings.Contains(buf.String(), "unseen=2tx(22.22%)/2000gas(5.00%)/14ms(28.00%) inflight=0") {
+			t.Errorf("unexpected text statistics: %s", buf.Bytes())
+		}
+	}
+
+	// Zero gas and time denominators must yield finite zero percentages.
+	p = newPayloadPrewarm(nil, 1)
+	p.txs[0].outcome = prewarmNoEntry
+	zero := p.summary(types.Receipts{{}}).reasons[absentUnseen]
+	if zero.TxPct != 100 || zero.GasPct != 0 || zero.TimePct != 0 {
+		t.Errorf("incorrect zero weights: %v", zero)
 	}
 }
 
@@ -328,6 +411,12 @@ func TestTxPrewarmStatistics(t *testing.T) {
 			}
 			if stats == nil {
 				t.Fatal("missing prewarm statistics")
+			}
+
+			// The only absent transaction targets an account with no code.
+			unsupported, _ := stats["unsupported"].(map[string]any)
+			if unsupported["txs"] != 1.0 || unsupported["gas"] != float64(receipts[3].GasUsed) {
+				t.Errorf("incorrect unsupported call statistics: %v", stats["unsupported"])
 			}
 
 			// Replay and shadow count the same hits and use receipt gas.
