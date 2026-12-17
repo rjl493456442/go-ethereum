@@ -17,7 +17,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"log/slog"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -32,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -92,7 +97,9 @@ func processPrewarmBlock(t testing.TB, bc *BlockChain, block *types.Block, cfg v
 		t.Fatal(err)
 	}
 	proc := NewStateProcessor(bc)
-	proc.prewarmer = bc.TxPrewarmer()
+	if w := bc.TxPrewarmer(); w != nil {
+		proc.prewarmer = newPayloadPrewarm(w, len(block.Transactions()))
+	}
 	res, err := proc.Process(t.Context(), block, db, nil, nil, cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +205,171 @@ func TestTxPrewarmNested(t *testing.T) {
 	}
 }
 
+// Only the synchronous import log may write to the test buffer.
+type prewarmStatsHandler struct{ slog.Handler }
+
+func (h prewarmStatsHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message != "Transaction prewarm statistics" {
+		return nil
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+// importPrewarmBlock returns the single statistics record, or nil if absent.
+// Keep callers sequential because they temporarily replace the root logger.
+func importPrewarmBlock(t *testing.T, ctx context.Context, bc *BlockChain, block *types.Block, witness bool) map[string]any {
+	t.Helper()
+	var buf bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	defer log.SetDefault(log.Root())
+	log.SetDefault(log.NewLogger(prewarmStatsHandler{log.JSONHandler(&buf)}))
+
+	got, err := bc.InsertBlockWithoutSetHead(ctx, block, witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (got != nil) != witness {
+		t.Fatalf("got witness %t, want %t", got != nil, witness)
+	}
+
+	if buf.Len() == 0 {
+		return nil
+	}
+	var stats map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &stats); err != nil {
+		t.Fatalf("expected a single statistics record: %v\n%s", err, buf.Bytes())
+	}
+	t.Log(buf.String())
+	return stats
+}
+
+func TestTxPrewarmWeights(t *testing.T) {
+	// Empty blocks have a defined zero coverage for all three weights.
+	if prewarmPercent(0, 0) != 0 {
+		t.Fatal("nonzero coverage for an empty block")
+	}
+
+	// Use different distributions for count, receipt gas and execution time.
+	// Neither validation nor replay adds to the execution time denominator.
+	var (
+		p        = newPayloadPrewarm(nil, 3)
+		receipts = types.Receipts{{GasUsed: 60_000}, {GasUsed: 30_000}, {GasUsed: 30_000}}
+	)
+	p.txs[0] = txPrewarm{
+		entry:      new(prewarmedCall),
+		outcome:    prewarmHit,
+		execution:  8 * time.Millisecond,
+		validation: time.Millisecond,
+		replay:     time.Millisecond,
+	}
+	p.txs[1] = txPrewarm{
+		entry:      new(prewarmedCall),
+		outcome:    prewarmStateChanged,
+		execution:  time.Millisecond,
+		validation: time.Millisecond,
+	}
+	p.txs[2] = txPrewarm{
+		outcome:   prewarmNoEntry,
+		execution: time.Millisecond,
+	}
+	s := p.summary(receipts)
+	if prewarmPercent(s.hits, len(p.txs)) != 33.33 || prewarmPercent(s.hitGas, s.totalGas) != 50 || prewarmPercent(s.hitTime, s.totalTime) != 80 {
+		t.Fatalf("incorrect reuse weights: %+v", s)
+	}
+	if s.validation != 2*time.Millisecond || s.replay != time.Millisecond {
+		t.Fatalf("incorrect overheads: %+v", s)
+	}
+}
+
+func TestTxPrewarmStatistics(t *testing.T) {
+	for _, name := range []string{"sequential", "parallel", "shadow", "disabled"} {
+		t.Run(name, func(t *testing.T) {
+			var (
+				cfg   = DefaultConfig()
+				store = common.Address{0xaa}
+				clock = common.Address{0xbb}
+				mode  = "replay"
+			)
+			cfg.TxPrewarm = name == "sequential" || name == "parallel"
+			cfg.TxPrewarmShadow = name == "shadow"
+			if cfg.TxPrewarmShadow {
+				mode = "shadow"
+			}
+			env := newBALTestEnv(types.GenesisAlloc{
+				store: {Code: program.New().Sstore(1, 42).Bytes()},
+				clock: {Code: program.New().Op(vm.TIMESTAMP, vm.POP).Bytes()},
+			})
+			if name == "sequential" {
+				env.cfg.AmsterdamTime = nil
+			}
+			// Exercise each outcome once.
+			bc, block, receipts := prewarmBlock(t, cfg, env.gspec, common.Address{},
+				prewarmCall{to: store},                // hit
+				prewarmCall{to: store},                // state miss on the same slot
+				prewarmCall{to: clock},                // timestamp mismatch
+				prewarmCall{to: common.Address{0xcc}}, // no contract code
+				prewarmCall{to: store},                // late
+			)
+			arrival := time.Now()
+			if w := bc.TxPrewarmer(); w != nil {
+				entry := w.get(block.ParentHash(), block.Transactions()[4].Hash())
+				if entry == nil {
+					t.Fatal("missing candidate for late lookup")
+				}
+				entry.ready = arrival.Add(time.Second)
+			}
+			stats := importPrewarmBlock(t, WithPrepareStart(t.Context(), arrival), bc, block, false)
+			// A disabled cache should emit no statistics.
+			if name == "disabled" {
+				if stats != nil {
+					t.Fatalf("unexpected statistics: %v", stats)
+				}
+				return
+			}
+			if stats == nil {
+				t.Fatal("missing prewarm statistics")
+			}
+
+			// Replay and shadow count the same hits and use receipt gas.
+			var total uint64
+			for _, receipt := range receipts {
+				total += receipt.GasUsed
+			}
+			hit := receipts[0].GasUsed
+			for key, want := range map[string]any{
+				"lvl":           "info",
+				"mode":          mode,
+				"number":        float64(block.NumberU64()),
+				"hash":          block.Hash().Hex(),
+				"txs":           5.0,
+				"cached":        3.0,
+				"hits":          1.0,
+				"absent":        1.0,
+				"late":          1.0,
+				"contextMiss":   1.0,
+				"stateMiss":     1.0,
+				"hitGas":        float64(hit),
+				"totalGas":      float64(total),
+				"hitRate":       20.0,
+				"timeEstimated": cfg.TxPrewarm,
+			} {
+				if stats[key] != want {
+					t.Errorf("%s = %v, want %v", key, stats[key], want)
+				}
+			}
+			if rate, ok := stats["gasHitRate"].(float64); !ok || math.Abs(rate-100*float64(hit)/float64(total)) > 0.01 {
+				t.Errorf("invalid gasHitRate: %v", stats["gasHitRate"])
+			}
+			if rate, ok := stats["timeHitRate"].(float64); !ok || rate < 0 || rate > 100 {
+				t.Errorf("invalid timeHitRate: %v", stats["timeHitRate"])
+			}
+			if stats["validation"] == nil || stats["replay"] == nil {
+				t.Errorf("missing timings: %v", stats)
+			}
+		})
+	}
+}
+
 // TestTxPrewarmImport exercises the same import path as newPayload. Witness
 // collection must see native execution even with a matching entry.
 func TestTxPrewarmImport(t *testing.T) {
@@ -221,12 +393,9 @@ func TestTxPrewarmImport(t *testing.T) {
 			if !tt.late {
 				arrival = time.Now()
 			}
-			witness, err := bc.InsertBlockWithoutSetHead(WithPrepareStart(t.Context(), arrival), block, tt.witness)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if (witness != nil) != tt.witness {
-				t.Fatalf("got witness %t, want %t", witness != nil, tt.witness)
+			stats := importPrewarmBlock(t, WithPrepareStart(t.Context(), arrival), bc, block, tt.witness)
+			if tt.witness && stats != nil {
+				t.Fatalf("unexpected witness statistics: %v", stats)
 			}
 			if got := bc.TxPrewarmer().hits.Load(); got != tt.hits {
 				t.Fatalf("got %d hits, want %d", got, tt.hits)
@@ -258,8 +427,8 @@ func TestTxPrewarmRetry(t *testing.T) {
 				entry.effects.ops[i].value = common.Hash{31: 99}
 			}
 		}
-		if _, err := bc.InsertBlockWithoutSetHead(t.Context(), block, false); err != nil {
-			t.Fatalf("native retry failed: %v", err)
+		if stats := importPrewarmBlock(t, t.Context(), bc, block, false); stats != nil {
+			t.Fatalf("unexpected retry statistics: %v", stats)
 		}
 		if w.hits.Load() != 1 || w.Busy() || !w.disabled.Load() || rawdb.ReadBadBlock(bc.db, block.Hash()) != nil {
 			t.Fatal("retry skipped, still busy or reported a bad block")

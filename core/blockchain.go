@@ -2440,12 +2440,19 @@ func (bc *BlockChain) processBlock(ctx context.Context, parentRoot common.Hash, 
 	}
 
 	// Process block using the parent state as reference point
-	processor := bc.processor
-	var hits uint64
+	var (
+		processor = bc.processor
+		prewarm   *payloadPrewarm
+		hits      uint64
+	)
 	if p, ok := processor.(*StateProcessor); ok && warmer != nil {
 		// The chain's shared processor can also be used for tracing and
 		// historical queries. Only the live import gets a cache handle.
-		processor = &StateProcessor{chain: p.chain, prewarmer: warmer}
+		prewarm = newPayloadPrewarm(warmer, len(block.Transactions()))
+		processor = &StateProcessor{
+			chain:     p.chain,
+			prewarmer: prewarm,
+		}
 		hits = warmer.hits.Load()
 	}
 	stats := new(ExecuteStats)
@@ -2528,6 +2535,11 @@ func (bc *BlockChain) processBlock(ctx context.Context, parentRoot common.Hash, 
 	stats.MgasPerSecond = float64(res.GasUsed) * 1000 / float64(elapsed)
 	if start, ok := prepareStart(ctx); ok {
 		stats.Prepare = startTime.Sub(start)
+	}
+	// Only report successful imports. A discarded attempt followed by a
+	// native retry contributed no reused transactions to the accepted block.
+	if prewarm != nil {
+		prewarm.report(block, res.Receipts)
 	}
 
 	return &blockProcessingResult{

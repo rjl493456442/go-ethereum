@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -300,9 +301,9 @@ type Message struct {
 	// moving the remainder into the EIP-8037 state gas reservoir.
 	skipExecutionGasCap bool
 
-	// Only populated for a pending transaction being recorded or a matching
-	// signed transaction in a live payload. Never set by RPC or system calls.
-	prewarm *prewarmedCall
+	// Set during speculative execution and live payloads with prewarming
+	// enabled, including misses. Never set by RPC or system calls.
+	prewarm *txPrewarm
 }
 
 // SkipNonceCheck disables the check of the message nonce against the account
@@ -882,7 +883,15 @@ func (st *stateTransition) executeCreate(rules params.Rules, value *uint256.Int)
 	child := st.gasRemaining.ForwardAll()
 	st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
 
+	// Creation cannot hit, but contributes to the block's execution time.
+	var start time.Time
+	if msg.prewarm != nil {
+		start = time.Now()
+	}
 	ret, _, result, vmerr := st.evm.Create(msg.From, msg.Data, child, value)
+	if msg.prewarm != nil {
+		msg.prewarm.execution = time.Since(start)
+	}
 	st.gasRemaining.Absorb(result, st.evm.Config.Tracer)
 
 	// If the contract creation failed (e.g. the initcode reverted or halted),

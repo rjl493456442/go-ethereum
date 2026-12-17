@@ -187,7 +187,7 @@ func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *typ
 	stop := context.AfterFunc(ctx, evm.Cancel)
 	defer stop()
 
-	msg.prewarm = entry
+	msg.prewarm = &txPrewarm{entry: entry}
 	db.SetTxContext(hash, 0, 1)
 	result, err := ApplyMessage(evm, msg, NewGasPool(header.GasLimit))
 	if err == nil && !result.Failed() && !evm.Cancelled() {
@@ -206,35 +206,40 @@ func (w *TxPrewarmer) Prewarm(ctx context.Context, parent *types.Header, tx *typ
 		return
 	}
 	entry.seen, entry.ready = tx.Time(), time.Now()
+	entry.execution = msg.prewarm.execution
 	w.entries[hash] = entry
 	w.size += size
 	prewarmRecorded.Mark(1)
 }
 
-func (w *TxPrewarmer) lookup(ctx context.Context, parent common.Hash, tx *types.Transaction, evm *vm.EVM, db *state.StateDB) *prewarmedCall {
+func (p *payloadPrewarm) lookup(ctx context.Context, index int, parent common.Hash, tx *types.Transaction, evm *vm.EVM, db *state.StateDB) *txPrewarm {
+	result := &p.txs[index]
 	if !prewarmSupported(evm.Config) || db.Witness() != nil {
-		return nil
+		return result
 	}
-	entry := w.get(parent, tx.Hash())
+	entry := p.cache.get(parent, tx.Hash())
 	if entry == nil {
+		result.outcome = prewarmNoEntry
 		prewarmAbsent.Mark(1)
-		return nil
+		return result
 	}
 	// The Engine API timestamps the request before decoding it. Exclude
 	// predictions that only finished while the payload was being prepared.
 	if arrival, ok := prepareStart(ctx); ok {
 		if entry.ready.After(arrival) {
+			result.outcome = prewarmTooLate
 			prewarmLate.Mark(1)
-			return nil
+			return result
 		}
-		if w.shadow {
+		if p.cache.shadow {
 			prewarmReadyLead.Update(arrival.Sub(entry.ready))
 			if !entry.seen.IsZero() && !entry.seen.After(arrival) {
 				prewarmSeenLead.Update(arrival.Sub(entry.seen))
 			}
 		}
 	}
-	return entry
+	result.entry = entry
+	return result
 }
 
 func (w *TxPrewarmer) get(parent, hash common.Hash) *prewarmedCall {
@@ -256,6 +261,7 @@ type prewarmedCall struct {
 	rules       params.Rules
 	invalid     bool
 	seen, ready time.Time
+	execution   time.Duration // Recorded CALL time, used to estimate replay coverage
 
 	number    uint64
 	time      uint64
@@ -333,31 +339,45 @@ func (c *prewarmedCall) matchesContext(st *stateTransition, gas vm.GasBudget) bo
 	return true
 }
 
-func recordCall(st *stateTransition, db *state.StateDB, gas vm.GasBudget, value *uint256.Int) ([]byte, vm.GasBudget, *callEffects, error) {
+func (tx *txPrewarm) recordCall(st *stateTransition, db *state.StateDB, gas vm.GasBudget, value *uint256.Int) ([]byte, vm.GasBudget, *callEffects, error) {
 	record := newCallRecord(db)
 	st.evm.StateDB = record
-	ret, out, err := st.evm.Call(st.msg.From, st.to(), st.msg.Data, gas, value)
+	ret, out, err := tx.nativeCall(st, gas, value)
 	st.evm.StateDB = db
 	return ret, out, record.finish(), err
 }
 
-func (c *prewarmedCall) call(st *stateTransition, gas vm.GasBudget, value *uint256.Int) ([]byte, vm.GasBudget, error) {
+func (tx *txPrewarm) nativeCall(st *stateTransition, gas vm.GasBudget, value *uint256.Int) ([]byte, vm.GasBudget, error) {
+	start := time.Now()
+	ret, out, err := st.evm.Call(st.msg.From, st.to(), st.msg.Data, gas, value)
+	tx.execution = time.Since(start)
+	return ret, out, err
+}
+
+func (tx *txPrewarm) call(st *stateTransition, gas vm.GasBudget, value *uint256.Int) ([]byte, vm.GasBudget, error) {
+	c := tx.entry
+	if c == nil {
+		return tx.nativeCall(st, gas, value)
+	}
 	db, ok := st.state.(*state.StateDB)
 	if !ok {
-		return st.evm.Call(st.msg.From, st.to(), st.msg.Data, gas, value)
+		return tx.nativeCall(st, gas, value)
 	}
 	if c.effects == nil {
 		// Only a private, unpublished candidate enters recording mode.
-		ret, out, effects, err := recordCall(st, db, gas, value)
+		ret, out, effects, err := tx.recordCall(st, db, gas, value)
 		if err == nil && len(ret) <= prewarmMaxReturn {
 			c.in, c.out, c.ret = gas, out, bytes.Clone(ret)
 			c.effects = effects
 		}
 		return ret, out, err
 	}
-	start := time.Now()
-	valid := c.matchesContext(st, gas)
+	var (
+		start = time.Now()
+		valid = c.matchesContext(st, gas)
+	)
 	if !valid {
+		tx.outcome = prewarmContextChanged
 		prewarmContextMiss.Mark(1)
 	} else if !c.effects.matches(db, c.root) {
 		// The probe may have touched a key the native call never reads.
@@ -365,25 +385,30 @@ func (c *prewarmedCall) call(st *stateTransition, gas vm.GasBudget, value *uint2
 		if db.Error() != nil {
 			c.owner.probeFailed.Store(true)
 		}
+		tx.outcome = prewarmStateChanged
 		prewarmStateMiss.Mark(1)
 		valid = false
 	}
-	prewarmValidationTime.UpdateSince(start)
+	tx.validation = time.Since(start)
+	prewarmValidationTime.Update(tx.validation)
 	if !valid {
 		c.owner.misses.Add(1)
-		return st.evm.Call(st.msg.From, st.to(), st.msg.Data, gas, value)
+		return tx.nativeCall(st, gas, value)
 	}
+
 	start = time.Now()
 	if c.owner.shadow {
 		// Always use the native result. Compare the entire ordered set of
 		// operations in addition to the gas budget and return bytes.
-		ret, out, effects, err := recordCall(st, db, gas, value)
+		ret, out, effects, err := tx.recordCall(st, db, gas, value)
 		prewarmShadowTime.UpdateSince(start)
 		if err != nil || out != c.out || !bytes.Equal(ret, c.ret) || !reflect.DeepEqual(effects, c.effects) {
+			tx.outcome = prewarmMismatch
 			prewarmDiverged.Mark(1)
 			c.owner.disabled.Store(true)
 			log.Error("Pending transaction prediction diverged, disabling cache", "tx", c.hash)
 		} else {
+			tx.outcome = prewarmHit
 			c.owner.shadowHits.Add(1)
 			prewarmShadowHit.Mark(1)
 		}
@@ -391,7 +416,10 @@ func (c *prewarmedCall) call(st *stateTransition, gas vm.GasBudget, value *uint2
 	}
 	c.effects.replay(db, c.rules.IsAmsterdam)
 	ret := bytes.Clone(c.ret)
-	prewarmReplayTime.UpdateSince(start)
+	tx.replay = time.Since(start)
+	tx.execution = c.execution
+	tx.outcome = prewarmHit
+	prewarmReplayTime.Update(tx.replay)
 	c.owner.hits.Add(1)
 	prewarmReplayed.Mark(1)
 	return ret, c.out, nil
