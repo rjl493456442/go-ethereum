@@ -1366,6 +1366,72 @@ func TestStateDBTransientStorage(t *testing.T) {
 	}
 }
 
+func TestStateDBVouchStorage(t *testing.T) {
+	var (
+		db, _ = New(types.EmptyRootHash, NewDatabaseForTesting())
+		rules = params.Rules{
+			IsAmsterdam: true,
+			IsEIP2929:   true,
+		}
+		addr      = common.Address{0x01}
+		key       = common.Hash{0x02}
+		value     = common.Hash{0x03}
+		transient = common.Hash{0x04}
+		zero      common.Hash
+	)
+	db.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+
+	// Vouch storage is separate from transient storage and does not warm an account.
+	db.SetTransientState(addr, key, transient)
+	if got := db.GetVouchState(addr, key); got != zero {
+		t.Fatalf("vouch after transient write = %x, want zero", got)
+	}
+	tx := db.Snapshot()
+	db.SetVouchState(addr, key, value)
+	if got := db.GetVouchState(common.Address{}, key); got != zero {
+		t.Fatalf("vouch for another account = %x, want zero", got)
+	}
+	if got := db.GetTransientState(addr, key); got != transient {
+		t.Fatalf("transient value after vouch write = %x, want %x", got, transient)
+	}
+	if db.AddressInAccessList(addr) {
+		t.Fatal("vouch storage warmed its owner")
+	}
+
+	// A copied snapshot restores a cleared vouch independently of the original.
+	frame := db.Snapshot()
+	db.SetVouchState(addr, key, zero)
+	cpy := db.Copy()
+	cpy.RevertToSnapshot(frame)
+	if got := cpy.GetVouchState(addr, key); got != value {
+		t.Fatalf("copied vouch after revert = %x, want %x", got, value)
+	}
+	if got := db.GetVouchState(addr, key); got != zero {
+		t.Fatalf("original vouch after copy reverted = %x, want zero", got)
+	}
+	cpy.RevertToSnapshot(tx)
+	if got := cpy.GetVouchState(addr, key); got != zero {
+		t.Fatalf("copied vouch after outer revert = %x, want zero", got)
+	}
+
+	// Finalizing a transaction discards the vouch without recording an account access.
+	db.SetVouchState(addr, key, value)
+	accesses := db.Finalise(rules)
+	if len(accesses.Accounts) != 0 {
+		t.Fatalf("vouch access recorded in BAL: %s", accesses.PrettyPrint())
+	}
+	if got := db.GetVouchState(addr, key); got != zero {
+		t.Fatalf("vouch after finalization = %x, want zero", got)
+	}
+
+	// Preparing a new execution also starts with empty vouch storage.
+	db.SetVouchState(addr, key, value)
+	db.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+	if got := db.GetVouchState(addr, key); got != zero {
+		t.Fatalf("vouch after preparation = %x, want zero", got)
+	}
+}
+
 func TestDeleteStorage(t *testing.T) {
 	var (
 		disk     = rawdb.NewMemoryDatabase()

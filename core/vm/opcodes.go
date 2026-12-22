@@ -213,8 +213,9 @@ const (
 	LOG4
 )
 
-// 0xa7 - delegation operations.
+// Authorization operations.
 const (
+	VOUCH           OpCode = 0xa5
 	SETSELFDELEGATE OpCode = 0xa7
 )
 
@@ -423,7 +424,8 @@ var opCodeToString = [256]string{
 	LOG3: "LOG3",
 	LOG4: "LOG4",
 
-	// 0xa7 - delegation ops.
+	// Authorization ops.
+	VOUCH:           "VOUCH",
 	SETSELFDELEGATE: "SETSELFDELEGATE",
 
 	// 0xd range - eof ops.
@@ -615,6 +617,7 @@ var stringToOp = map[string]OpCode{
 	"LOG2":            LOG2,
 	"LOG3":            LOG3,
 	"LOG4":            LOG4,
+	"VOUCH":           VOUCH,
 	"SETSELFDELEGATE": SETSELFDELEGATE,
 	"DATALOAD":        DATALOAD,
 	"DATALOADN":       DATALOADN,

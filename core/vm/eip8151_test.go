@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 )
 
@@ -114,13 +115,17 @@ func TestEIP8151Gas(t *testing.T) {
 	checkECRecover(t, evm, input, 3200, 3200, false, nil)
 }
 
-func TestEIP8151Vouch(t *testing.T) {
+func TestEIP8565ECRecover(t *testing.T) {
 	db, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
 	evm := newEIP8151EVM(db, true)
+	defer evm.Release()
 
-	precompile := common.Address{19: 1}
+	var (
+		precompile = common.Address{19: 1}
+		input      = eip8151Input()
+		key        = crypto.Keccak256Hash(input)
+	)
 	db.Prepare(evm.chainRules, common.Address{}, evm.Context.Coinbase, &precompile, ActivePrecompiles(evm.chainRules), nil)
-	input := eip8151Input()
 
 	// The high-s form is a different signature over the same digest by the same signer.
 	otherSig := bytes.Clone(input)
@@ -134,14 +139,25 @@ func TestEIP8151Vouch(t *testing.T) {
 	// and needs no vouch. The signer is now warm, so the call costs 3200 gas.
 	checkECRecover(t, evm, otherSig, 3200, 3200, true, nil)
 
-	slot := common.HexToHash("0x93ab845d612d81f858c3ef3d743d2b4051a59215aeae54534c271a352b93b7ff")
-	db.SetCode(eip8151Signer, asm(PUSH1, 2, PUSH32, slot[:], TSTORE, STOP), tracing.CodeChangeUnspecified)
-	db.SetTransientState(common.Address{}, slot, common.Hash{1}) // The caller cannot vouch for the signer.
+	// Another account's vouch and the signer's transient storage have no effect.
+	legacyKey := common.HexToHash("0x93ab845d612d81f858c3ef3d743d2b4051a59215aeae54534c271a352b93b7ff")
+	db.SetTransientState(eip8151Signer, legacyKey, common.Hash{1})
+	db.SetTransientState(eip8151Signer, key, common.Hash{1})
+	db.SetVouchState(common.Address{}, key, common.Hash{1})
+	db.SetCode(eip8151Signer, asm(STOP), tracing.CodeChangeUnspecified)
 	checkECRecover(t, evm, input, 3200, 3200, false, nil)
-	if _, _, err := evm.Call(common.Address{}, eip8151Signer, nil, NewGasBudget(1000, 0), new(uint256.Int)); err != nil {
-		t.Fatal(err)
+
+	run := func(code []byte, wantErr error) {
+		t.Helper()
+		db.SetCode(eip8151Signer, code, tracing.CodeChangeUnspecified)
+		if _, _, err := evm.Call(common.Address{}, eip8151Signer, nil, NewGasBudget(1000, 0), new(uint256.Int)); err != wantErr {
+			t.Fatalf("vouching call returned %v, want %v", err, wantErr)
+		}
 	}
+
 	// The exact signature matches the vouch the signer just wrote.
+	set := asm(PUSH1, 2, PUSH32, key[:], VOUCH, STOP)
+	run(set, nil)
 	checkECRecover(t, evm, input, 3200, 3200, true, nil)
 
 	// Right padding restores the omitted zero byte and preserves the vouch.
@@ -150,13 +166,116 @@ func TestEIP8151Vouch(t *testing.T) {
 	// The appended byte is ignored, so the signature still matches the vouch.
 	checkECRecover(t, evm, append(bytes.Clone(input), 0xff), 3200, 3200, true, nil)
 
-	// The other signature uses a different slot and returns empty output.
+	// The other signature uses a different key and returns empty output.
 	checkECRecover(t, evm, otherSig, 3200, 3200, false, nil)
 
+	// Reverting a clear preserves the previous vouch.
+	run(asm(PUSH0, PUSH32, key[:], VOUCH, PUSH0, PUSH0, REVERT), ErrExecutionReverted)
+	checkECRecover(t, evm, input, 3200, 3200, true, nil)
+
+	// A successful clear disables recovery for the exact signature.
+	run(asm(PUSH0, PUSH32, key[:], VOUCH, STOP), nil)
+	checkECRecover(t, evm, input, 3200, 3200, false, nil)
+
 	// The next transaction starts cold and the previous vouch has expired.
+	run(set, nil)
 	db.Finalise(evm.chainRules)
 	db.Prepare(evm.chainRules, common.Address{}, evm.Context.Coinbase, &precompile, ActivePrecompiles(evm.chainRules), nil)
 	checkECRecover(t, evm, input, 6100, 6100, false, nil)
+}
+
+func TestEIP8565Opcode(t *testing.T) {
+	var (
+		addr = common.Address{19: 0xaa}
+		key  = common.Hash{31: 1}
+		code = asm(PUSH1, 2, PUSH1, 1, VOUCH, STOP)
+	)
+	for _, tc := range []struct {
+		name     string
+		active   bool
+		readOnly bool
+		code     []byte
+		gas      uint64
+		want     common.Hash
+		wantErr  error
+	}{
+		// The opcode is undefined before Bogota.
+		{
+			name:    "inactive",
+			code:    code,
+			gas:     106,
+			wantErr: &ErrInvalidOpCode{opcode: VOUCH},
+		},
+
+		// Two pushes and VOUCH cost exactly 106 gas.
+		{
+			name:   "exact gas",
+			active: true,
+			code:   code,
+			gas:    106,
+			want:   common.Hash{31: 2},
+		},
+
+		// One gas less cannot write a vouch.
+		{
+			name:    "out of gas",
+			active:  true,
+			code:    code,
+			gas:     105,
+			wantErr: ErrOutOfGas,
+		},
+
+		// Static execution cannot write a vouch.
+		{
+			name:     "static",
+			active:   true,
+			readOnly: true,
+			code:     code,
+			gas:      106,
+			wantErr:  ErrWriteProtection,
+		},
+
+		// VOUCH requires both a key and a value.
+		{
+			name:   "stack underflow",
+			active: true,
+			code:   asm(PUSH1, 1, VOUCH),
+			gas:    106,
+			wantErr: &ErrStackUnderflow{
+				stackLen: 1,
+				required: 2,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			evm := newEIP8151EVM(db, tc.active)
+			defer evm.Release()
+			db.Prepare(evm.chainRules, common.Address{}, evm.Context.Coinbase, nil, ActivePrecompiles(evm.chainRules), nil)
+
+			// Run just the bytecode so call setup does not contribute account reads.
+			contract := NewContract(common.Address{}, addr, new(uint256.Int), NewGasBudget(tc.gas, 0), nil)
+			contract.SetCallCode(common.Hash{}, tc.code)
+			if _, err := evm.Run(contract, nil, tc.readOnly); !reflect.DeepEqual(err, tc.wantErr) {
+				t.Fatalf("execution error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && contract.Gas.UsedExecutionGas != 106 {
+				t.Errorf("used %d gas, want 106", contract.Gas.UsedExecutionGas)
+			}
+			if got := db.GetVouchState(addr, key); got != tc.want {
+				t.Errorf("vouch = %x, want %x", got, tc.want)
+			}
+			if addrWarm, slotWarm := db.SlotInAccessList(addr, key); addrWarm || slotWarm {
+				t.Error("vouch added to access list")
+			}
+			if got := db.Finalise(evm.chainRules); len(got.Accounts) != 0 {
+				t.Fatalf("vouch added to block access list:\n%s", got.PrettyPrint())
+			}
+		})
+	}
 }
 
 func TestEIP8151BlockAccessList(t *testing.T) {

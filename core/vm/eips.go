@@ -218,6 +218,25 @@ func opTstore(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
+// enable8565 enables the VOUCH opcode as specified in EIP-8565.
+func enable8565(jt *JumpTable) {
+	jt[VOUCH] = &operation{
+		execute:     opVouch,
+		constantGas: params.VouchGas,
+		minStack:    minStack(2, 0),
+		maxStack:    maxStack(2, 0),
+	}
+}
+
+func opVouch(_ *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	key, value := scope.Stack.pop2()
+	evm.StateDB.SetVouchState(scope.Contract.Address(), key.Bytes32(), value.Bytes32())
+	return nil, nil
+}
+
 // opBaseFee implements BASEFEE opcode
 func opBaseFee(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	scope.Stack.get().SetFromBig(evm.Context.BaseFee)
