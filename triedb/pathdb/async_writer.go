@@ -57,6 +57,7 @@ func (w *asyncWriter) loop() {
 			w.err = err
 		}
 		w.done += 1
+		writerPendingGauge.Dec(1)
 		w.cond.Broadcast()
 		w.lock.Unlock()
 	}
@@ -78,6 +79,7 @@ func (w *asyncWriter) submit(task func() error) error {
 		return errWriterClosed
 	}
 	w.queued += 1
+	writerPendingGauge.Inc(1)
 	w.lock.Unlock()
 
 	w.tasks <- task

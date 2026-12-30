@@ -72,6 +72,9 @@ var (
 	compactInputMeter  = metrics.NewRegisteredMeter("pathdb/compact/input", nil)
 	compactOutputMeter = metrics.NewRegisteredMeter("pathdb/compact/output", nil)
 
+	// Unfinished tasks across all writers, including running tasks and blocked submissions.
+	writerPendingGauge = metrics.NewRegisteredGauge("pathdb/writer/pending", nil)
+
 	commitWaitTimer      = metrics.NewRegisteredResettingTimer("pathdb/commit/wait", nil)
 	commitFlattenTimer   = metrics.NewRegisteredResettingTimer("pathdb/commit/flatten", nil)
 	commitLayersMeter    = metrics.NewRegisteredMeter("pathdb/commit/layers", nil)
