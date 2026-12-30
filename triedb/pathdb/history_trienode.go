@@ -780,20 +780,20 @@ func (r *trienodeHistoryReader) read(owner common.Hash, path string) ([]byte, bo
 	return ir.read([]byte(path))
 }
 
-// writeTrienodeHistory persists the trienode history associated with the given diff layer.
-func writeTrienodeHistory(writer ethdb.AncientWriter, dl *diffLayer, rate uint32) error {
+// writeTrienodeHistory persists the trie node changes for a state transition.
+func writeTrienodeHistory(writer ethdb.AncientWriter, change stateTransition, set *nodeSetWithOrigin, rate uint32) error {
 	start := time.Now()
-	nodes, err := dl.nodes.encodeNodeHistory(dl.root, rate)
+	nodes, err := set.encodeNodeHistory(change.root, rate)
 	if err != nil {
 		return err
 	}
-	h := newTrienodeHistory(dl.rootHash(), dl.parent.rootHash(), dl.block, nodes)
+	h := newTrienodeHistory(change.root, change.parent, change.block, nodes)
 	header, keySection, valueSection, err := h.encode()
 	if err != nil {
 		return err
 	}
 	// Write history data into five freezer table respectively.
-	if err := rawdb.WriteTrienodeHistory(writer, dl.stateID(), header, keySection, valueSection); err != nil {
+	if err := rawdb.WriteTrienodeHistory(writer, change.id, header, keySection, valueSection); err != nil {
 		return err
 	}
 	trienodeHistoryDataBytesMeter.Mark(int64(len(valueSection)))
@@ -801,7 +801,7 @@ func writeTrienodeHistory(writer ethdb.AncientWriter, dl *diffLayer, rate uint32
 	trienodeHistoryBuildTimeMeter.UpdateSince(start)
 
 	log.Debug(
-		"Stored trienode history", "id", dl.stateID(), "block", dl.block,
+		"Stored trienode history", "id", change.id, "block", change.block,
 		"header", common.StorageSize(len(header)),
 		"keySection", common.StorageSize(len(keySection)),
 		"valueSection", common.StorageSize(len(valueSection)),

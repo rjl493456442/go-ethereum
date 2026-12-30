@@ -654,28 +654,40 @@ func readMergedStateHistory(freezer ethdb.AncientReader, last uint64, count uint
 	return newStateHistory(newest.meta.root, oldest.meta.parent, newest.meta.block, accounts, storages, newest.meta.version != stateHistoryV0), n, nil
 }
 
-// writeStateHistory persists the state history associated with the given diff layer.
-func writeStateHistory(writer ethdb.AncientWriter, dl *diffLayer) error {
-	// Short circuit if state set is not available.
-	if dl.states == nil {
-		return errors.New("state change set is not available")
+// newStateHistoryWriter retains only the original values, leaving the sorting
+// and encoding to the background writer.
+func newStateHistoryWriter(writer ethdb.AncientWriter, change stateTransition, states *StateSetWithOrigin) func() error {
+	if states == nil {
+		return func() error { return errors.New("state change set is not available") }
 	}
 	var (
+		accounts      = states.accountOrigin
+		storages      = states.storageOrigin
+		rawStorageKey = states.rawStorageKey
+	)
+	return func() error {
+		return writeStateHistory(writer, change, accounts, storages, rawStorageKey)
+	}
+}
+
+// writeStateHistory persists the original account and storage values.
+func writeStateHistory(writer ethdb.AncientWriter, change stateTransition, accounts map[common.Address][]byte, storages map[common.Address]map[common.Hash][]byte, rawStorageKey bool) error {
+	var (
 		start   = time.Now()
-		history = newStateHistory(dl.rootHash(), dl.parentLayer().rootHash(), dl.block, dl.states.accountOrigin, dl.states.storageOrigin, dl.states.rawStorageKey)
+		history = newStateHistory(change.root, change.parent, change.block, accounts, storages, rawStorageKey)
 	)
 	accountData, storageData, accountIndex, storageIndex := history.encode()
 	dataSize := common.StorageSize(len(accountData) + len(storageData))
 	indexSize := common.StorageSize(len(accountIndex) + len(storageIndex))
 
 	// Write history data into five freezer table respectively.
-	if err := rawdb.WriteStateHistory(writer, dl.stateID(), history.meta.encode(), accountIndex, storageIndex, accountData, storageData); err != nil {
+	if err := rawdb.WriteStateHistory(writer, change.id, history.meta.encode(), accountIndex, storageIndex, accountData, storageData); err != nil {
 		return err
 	}
 	stateHistoryDataBytesMeter.Mark(int64(dataSize))
 	stateHistoryIndexBytesMeter.Mark(int64(indexSize))
 	stateHistoryBuildTimeMeter.UpdateSince(start)
-	log.Debug("Stored state history", "id", dl.stateID(), "block", dl.block, "data", dataSize, "index", indexSize, "elapsed", common.PrettyDuration(time.Since(start)))
+	log.Debug("Stored state history", "id", change.id, "block", change.block, "data", dataSize, "index", indexSize, "elapsed", common.PrettyDuration(time.Since(start)))
 
 	return nil
 }

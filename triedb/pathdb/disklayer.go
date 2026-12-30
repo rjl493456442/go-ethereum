@@ -327,6 +327,15 @@ func (dl *diskLayer) update(root common.Hash, id uint64, block uint64, nodes *no
 	return newDiffLayer(dl, root, id, block, nodes, states)
 }
 
+// stateTransition holds the metadata needed to write both histories without
+// keeping the diff layer or its parent alive.
+type stateTransition struct {
+	id     uint64
+	block  uint64
+	root   common.Hash
+	parent common.Hash
+}
+
 // historyTask returns the task storing the specified history, indexing it if
 // indexing is permitted and truncating the history tail beyond the configured
 // limit.
@@ -334,28 +343,33 @@ func (dl *diskLayer) update(root common.Hash, id uint64, block uint64, nodes *no
 // What's more, this function also returns a flag indicating whether the
 // buffer flushing is required, ensuring the persistent state ID is always
 // greater than or equal to the first history ID.
-func (dl *diskLayer) historyTask(typ historyType, diff *diffLayer) (func() error, bool, error) {
+func (dl *diskLayer) historyTask(typ historyType, change stateTransition, diff *diffLayer) (func() error, bool, error) {
 	var (
 		limit     uint64
 		freezer   ethdb.AncientStore
 		indexer   *historyIndexer
-		writeFunc func(writer ethdb.AncientWriter, dl *diffLayer) error
+		writeFunc func() error
 	)
 	switch typ {
 	case typeStateHistory:
 		freezer = dl.db.stateFreezer
 		indexer = dl.db.stateIndexer
-		writeFunc = writeStateHistory
+		writeFunc = newStateHistoryWriter(freezer, change, diff.states)
 		limit = dl.db.config.StateHistory
 	case typeTrienodeHistory:
-		freezer = dl.db.trienodeFreezer
-		indexer = dl.db.trienodeIndexer
-		writeFunc = func(writer ethdb.AncientWriter, diff *diffLayer) error {
-			return writeTrienodeHistory(writer, diff, dl.db.config.FullValueCheckpoint)
-		}
 		// Skip the history commit if the trienode history is not permitted
 		if dl.db.config.TrienodeHistory < 0 {
 			return nil, false, nil
+		}
+		freezer = dl.db.trienodeFreezer
+		indexer = dl.db.trienodeIndexer
+
+		var (
+			nodes = diff.nodes
+			rate  = dl.db.config.FullValueCheckpoint
+		)
+		writeFunc = func() error {
+			return writeTrienodeHistory(freezer, change, nodes, rate)
 		}
 		limit = uint64(dl.db.config.TrienodeHistory)
 	default:
@@ -369,7 +383,7 @@ func (dl *diskLayer) historyTask(typ historyType, diff *diffLayer) (func() error
 	// limitation once the history is stored. The tail read here may lag behind
 	// the scheduled truncations, which yields the same truncation target.
 	var (
-		id       = diff.stateID()
+		id       = change.id
 		newFirst uint64 // the id of first history **after truncation**, 0 for no truncation
 		flush    bool
 	)
@@ -403,7 +417,7 @@ func (dl *diskLayer) historyTask(typ historyType, diff *diffLayer) (func() error
 	task := func() error {
 		// Bail out with an error if writing the state history fails.
 		// This can happen, for example, if the device is full.
-		if err := writeFunc(freezer, diff); err != nil {
+		if err := writeFunc(); err != nil {
 			return err
 		}
 		// Notify the history indexer for newly created history
@@ -438,14 +452,25 @@ func (dl *diskLayer) historyTask(typ historyType, diff *diffLayer) (func() error
 // configured with different lengths, the buffer will be flushed once either of
 // them meets its threshold.
 func (dl *diskLayer) write(diff *diffLayer) (bool, error) {
-	states, flushA, err := dl.historyTask(typeStateHistory, diff)
+	var (
+		diskdb  = dl.db.diskdb
+		genesis = dl.id == 0
+		change  = stateTransition{
+			id:     diff.id,
+			block:  diff.block,
+			root:   diff.root,
+			parent: dl.root,
+		}
+	)
+	states, flushA, err := dl.historyTask(typeStateHistory, change, diff)
 	if err != nil {
 		return false, err
 	}
-	trienodes, flushB, err := dl.historyTask(typeTrienodeHistory, diff)
+	trienodes, flushB, err := dl.historyTask(typeTrienodeHistory, change, diff)
 	if err != nil {
 		return false, err
 	}
+
 	task := func() error {
 		// Construct and store the histories first. If crash happens after storing
 		// the histories but without flushing the corresponding states(journal),
@@ -461,10 +486,10 @@ func (dl *diskLayer) write(diff *diffLayer) (bool, error) {
 		// Store the root->id lookup afterwards. All stored lookups are identified
 		// by the **unique** state root. It's impossible that in the same chain
 		// blocks are not adjacent but have the same root.
-		if dl.id == 0 {
-			rawdb.WriteStateID(dl.db.diskdb, dl.root, 0)
+		if genesis {
+			rawdb.WriteStateID(diskdb, change.parent, 0)
 		}
-		rawdb.WriteStateID(dl.db.diskdb, diff.rootHash(), diff.stateID())
+		rawdb.WriteStateID(diskdb, change.root, change.id)
 		return nil
 	}
 	return flushA || flushB, dl.db.writer.submit(task)
