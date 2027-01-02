@@ -155,16 +155,12 @@ func (q *queue) add(tx *types.Transaction) (*common.Hash, error) {
 // for promotion any that are now executable. It also drops any transactions that are
 // deemed too old (nonce too low) or too costly (insufficient funds or over gas limit).
 //
-// Returns three lists:
-// - all transactions that were removed from the queue and selected for promotion;
-// - all other transactions that were removed from the queue and dropped;
-// - the list of addresses removed.
-func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, currentState *state.StateDB, nonces *noncer) ([]*types.Transaction, []common.Hash, []common.Address) {
+// Returns the transactions to promote and the hashes to drop.
+func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, currentState *state.StateDB, nonces *noncer) ([]*types.Transaction, []common.Hash) {
 	// Track the promotable transactions to broadcast them at once
 	var (
-		promotable       []*types.Transaction
-		dropped          []common.Hash
-		removedAddresses []common.Address
+		promotable []*types.Transaction
+		dropped    []common.Hash
 	)
 	// Iterate over all accounts and promote any executable transactions
 	for _, addr := range accounts {
@@ -172,12 +168,7 @@ func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, c
 		if list == nil {
 			continue // Just in case someone calls with a non existing account
 		}
-		// Drop all transactions that are deemed too old (low nonce), and all of
-		// them if the sender can no longer send transactions
-		forwards := list.Forward(currentState.GetNonce(addr))
-		if !txpool.IsEOA(currentState, addr) {
-			forwards = append(forwards, list.Cap(0)...)
-		}
+		forwards := list.filterSender(currentState, addr, currentState.GetNonce(addr))
 		for _, tx := range forwards {
 			dropped = append(dropped, tx.Hash())
 		}
@@ -211,24 +202,23 @@ func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, c
 			delete(q.queued, addr)
 			delete(q.beats, addr)
 			queuedAddrsGauge.Dec(1)
-			removedAddresses = append(removedAddresses, addr)
 		}
 	}
 	queuedGauge.Dec(int64(len(dropped)))
-	return promotable, dropped, removedAddresses
+	return promotable, dropped
 }
 
 // truncate drops the oldest transactions from the queue until the total
-// number is below the configured limit. Returns the hashes of all dropped
-// transactions and the addresses of accounts that became empty due to
-// the truncation.
-func (q *queue) truncate() ([]common.Hash, []common.Address) {
+// number is below the configured limit.
+//
+// Returns the hashes of dropped transactions.
+func (q *queue) truncate() []common.Hash {
 	queued := uint64(0)
 	for _, list := range q.queued {
 		queued += uint64(list.Len())
 	}
 	if queued <= q.config.GlobalQueue {
-		return nil, nil
+		return nil
 	}
 
 	// Sort all accounts with queued transactions by heartbeat
@@ -239,10 +229,7 @@ func (q *queue) truncate() ([]common.Hash, []common.Address) {
 	sort.Sort(sort.Reverse(addresses))
 
 	// Drop transactions until the total is below the limit
-	var (
-		removed          = make([]common.Hash, 0)
-		removedAddresses = make([]common.Address, 0)
-	)
+	var removed []common.Hash
 	for drop := queued - q.config.GlobalQueue; drop > 0 && len(addresses) > 0; {
 		addr := addresses[len(addresses)-1]
 		list := q.queued[addr.address]
@@ -257,7 +244,6 @@ func (q *queue) truncate() ([]common.Hash, []common.Address) {
 			}
 			drop -= size
 			queuedRateLimitMeter.Mark(int64(size))
-			removedAddresses = append(removedAddresses, addr.address)
 			continue
 		}
 		// Otherwise drop only last few transactions
@@ -270,7 +256,7 @@ func (q *queue) truncate() ([]common.Hash, []common.Address) {
 		}
 	}
 	// No need to clear empty accounts, remove already does that
-	return removed, removedAddresses
+	return removed
 }
 
 // addressByHeartbeat is an account address tagged with its last activity timestamp.

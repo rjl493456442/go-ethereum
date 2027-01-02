@@ -73,6 +73,14 @@ var (
 	// remains pending (and vice-versa).
 	ErrAlreadyReserved = errors.New("address already reserved")
 
+	// ErrAuthorityReserved is returned when an authority already has multiple
+	// transactions in flight as a sender.
+	ErrAuthorityReserved = errors.New("authority already reserved")
+
+	// ErrOutOfOrderTxFromDelegated is returned for a nonce gap on an account
+	// with a delegation or pending authorization.
+	ErrOutOfOrderTxFromDelegated = errors.New("gapped-nonce tx from delegated accounts")
+
 	// ErrInflightTxLimitReached is returned when the maximum number of in-flight
 	// transactions is reached for specific accounts.
 	ErrInflightTxLimitReached = errors.New("in-flight transaction limit reached for delegated accounts")

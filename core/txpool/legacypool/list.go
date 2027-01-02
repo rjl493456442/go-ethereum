@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
@@ -454,11 +455,31 @@ func (l *list) Add(tx *types.Transaction, priceBump uint64) (bool, *types.Transa
 	return true, old
 }
 
+// filterSender removes stale transactions and applies changes to sender code.
+// A newly delegated account may keep only the transaction at its state nonce.
+func (l *list) filterSender(statedb *state.StateDB, addr common.Address, nonce uint64) types.Transactions {
+	var (
+		dropped                 = l.Forward(nonce)
+		eligible, delegated7702 = txpool.SenderStatus(statedb, addr)
+	)
+	if !eligible {
+		return append(dropped, l.Cap(0)...)
+	}
+	if !delegated7702 {
+		return dropped
+	}
+	if !l.Contains(nonce) {
+		return append(dropped, l.Cap(0)...)
+	}
+	return append(dropped, l.Cap(1)...)
+}
+
 // Forward removes all transactions from the list with a nonce lower than the
 // provided threshold. Every removed transaction is returned for any post-removal
 // maintenance.
 func (l *list) Forward(threshold uint64) types.Transactions {
 	defer l.resized(l.Len())
+
 	txs := l.txs.Forward(threshold)
 	l.subTotalCost(txs)
 	return txs
@@ -475,6 +496,7 @@ func (l *list) Forward(threshold uint64) types.Transactions {
 // the newly invalidated transactions.
 func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactions, types.Transactions) {
 	defer l.resized(l.Len())
+
 	// If all transactions are below the threshold, short circuit
 	if l.costcap.Cmp(costLimit) <= 0 && l.gascap <= gasLimit {
 		return nil, nil
@@ -512,6 +534,7 @@ func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactio
 // exceeding that limit.
 func (l *list) Cap(threshold int) types.Transactions {
 	defer l.resized(l.Len())
+
 	txs := l.txs.Cap(threshold)
 	l.subTotalCost(txs)
 	return txs
@@ -522,6 +545,7 @@ func (l *list) Cap(threshold int) types.Transactions {
 // the deletion (strict mode only).
 func (l *list) Remove(tx *types.Transaction) (bool, types.Transactions) {
 	defer l.resized(l.Len())
+
 	// Remove the transaction from the set
 	nonce := tx.Nonce()
 	if removed := l.txs.Remove(nonce); !removed {

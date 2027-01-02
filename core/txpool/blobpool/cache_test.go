@@ -109,7 +109,7 @@ func newTestCache(t *testing.T, txConfig []txSpec) *testCache {
 		blobfee: uint256.NewInt(1),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("init pool: %v", err)
 	}

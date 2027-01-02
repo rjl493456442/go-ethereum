@@ -29,7 +29,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -40,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/txpool"
+	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -187,42 +187,8 @@ func (bc *testBlockChain) Genesis() *types.Block {
 	return types.NewBlock(bc.CurrentBlock(), nil, nil, trie.NewStackTrie(nil))
 }
 
-// reserver is a utility struct to sanity check that accounts are
-// properly reserved by the blobpool (no duplicate reserves or unreserves).
-type reserver struct {
-	accounts map[common.Address]struct{}
-	lock     sync.RWMutex
-}
-
 func newReserver() txpool.Reserver {
-	return &reserver{accounts: make(map[common.Address]struct{})}
-}
-
-func (r *reserver) Hold(addr common.Address) error {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if _, exists := r.accounts[addr]; exists {
-		panic("already reserved")
-	}
-	r.accounts[addr] = struct{}{}
-	return nil
-}
-
-func (r *reserver) Release(addr common.Address) error {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if _, exists := r.accounts[addr]; !exists {
-		panic("not reserved")
-	}
-	delete(r.accounts, addr)
-	return nil
-}
-
-func (r *reserver) Has(address common.Address) bool {
-	r.lock.RLock()
-	defer r.lock.RUnlock()
-	_, exists := r.accounts[address]
-	return exists
+	return txpool.NewReservationTracker().NewHandle(0)
 }
 
 // makeTx is a utility method to construct a random blob transaction and sign it
@@ -736,7 +702,7 @@ func TestOpenDrops(t *testing.T) {
 		blobfee: uint256.NewInt(params.BlobTxMinBlobGasprice),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -856,7 +822,7 @@ func TestOpenIndex(t *testing.T) {
 		blobfee: uint256.NewInt(params.BlobTxMinBlobGasprice),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -957,7 +923,7 @@ func TestOpenHeap(t *testing.T) {
 		blobfee: uint256.NewInt(105),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -1039,7 +1005,7 @@ func TestOpenCap(t *testing.T) {
 			blobfee: uint256.NewInt(105),
 			statedb: statedb,
 		}
-		pool := New(Config{Datadir: storage, Datacap: datacap}, chain, nil)
+		pool := New(Config{Datadir: storage, Datacap: datacap}, chain)
 		if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 			t.Fatalf("failed to create blob pool: %v", err)
 		}
@@ -1140,7 +1106,7 @@ func TestChangingSlotterSize(t *testing.T) {
 			blobfee: uint256.NewInt(105),
 			statedb: statedb,
 		}
-		pool := New(Config{Datadir: storage}, chain, nil)
+		pool := New(Config{Datadir: storage}, chain)
 		if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 			t.Fatalf("failed to create blob pool: %v", err)
 		}
@@ -1244,7 +1210,7 @@ func TestBillyMigration(t *testing.T) {
 			blobfee: uint256.NewInt(105),
 			statedb: statedb,
 		}
-		pool := New(Config{Datadir: storage}, chain, nil)
+		pool := New(Config{Datadir: storage}, chain)
 		if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 			t.Fatalf("failed to create blob pool: %v", err)
 		}
@@ -1325,7 +1291,7 @@ func TestLegacyTxConversion(t *testing.T) {
 		blobfee: uint256.NewInt(params.BlobTxMinBlobGasprice),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -1398,7 +1364,7 @@ func TestLegacyLimboConversion(t *testing.T) {
 		blobfee: uint256.NewInt(params.BlobTxMinBlobGasprice),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -1468,7 +1434,7 @@ func TestBlobCountLimit(t *testing.T) {
 		blobfee: uint256.NewInt(105),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: t.TempDir()}, chain, nil)
+	pool := New(Config{Datadir: t.TempDir()}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -1508,7 +1474,7 @@ func TestPendingFirstSeen(t *testing.T) {
 		blobfee: uint256.NewInt(105),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: t.TempDir()}, chain, nil)
+	pool := New(Config{Datadir: t.TempDir()}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -1971,7 +1937,7 @@ func TestAdd(t *testing.T) {
 			blobfee: uint256.NewInt(1),
 			statedb: statedb,
 		}
-		pool := New(Config{Datadir: storage}, chain, nil)
+		pool := New(Config{Datadir: storage}, chain)
 		if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 			t.Fatalf("test %d: failed to create blob pool: %v", i, err)
 		}
@@ -2047,6 +2013,142 @@ func TestAdd(t *testing.T) {
 	}
 }
 
+func TestCrossPoolAuthorizations(t *testing.T) {
+	const nonce = 100 // Allow two entries in the blob reorder buffer.
+	var (
+		alice, _   = crypto.GenerateKey()
+		bob, _     = crypto.GenerateKey()
+		sender     = crypto.PubkeyToAddress(alice.PublicKey)
+		statedb, _ = state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		config     = params.MainnetChainConfig
+		tracker    = txpool.NewReservationTracker()
+	)
+	statedb.AddBalance(sender, uint256.NewInt(params.Ether), tracing.BalanceChangeUnspecified)
+	statedb.AddBalance(crypto.PubkeyToAddress(bob.PublicKey), uint256.NewInt(params.Ether), tracing.BalanceChangeUnspecified)
+	statedb.SetNonce(sender, nonce, tracing.NonceChangeUnspecified)
+	chain := &testBlockChain{
+		config:    config,
+		basefee:   uint256.NewInt(1),
+		blobfee:   uint256.NewInt(1),
+		statedb:   statedb,
+		blockTime: config.PragueTime,
+	}
+	legacy := legacypool.New(legacypool.DefaultConfig, chain)
+	if err := legacy.Init(1, chain.CurrentBlock(), tracker.NewHandle(0)); err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+
+	blobs := New(Config{Datadir: t.TempDir()}, chain)
+	if err := blobs.Init(1, chain.CurrentBlock(), tracker.NewHandle(1)); err != nil {
+		t.Fatal(err)
+	}
+	defer blobs.Close()
+
+	auth, err := types.SignSetCode(alice, types.SetCodeAuthorization{
+		ChainID: *uint256.MustFromBig(config.ChainID),
+		Address: common.Address{0xaa},
+		Nonce:   nonce,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		signer  = types.LatestSigner(config)
+		setCode = types.MustSignNewTx(bob, signer, &types.SetCodeTx{
+			ChainID:   uint256.MustFromBig(config.ChainID),
+			GasTipCap: uint256.NewInt(2),
+			GasFeeCap: uint256.NewInt(2),
+			Gas:       100000,
+			AuthList:  []types.SetCodeAuthorization{auth},
+		})
+		plain = types.MustSignNewTx(alice, signer, &types.LegacyTx{
+			Nonce:    nonce,
+			GasPrice: big.NewInt(2),
+			Gas:      21000,
+			To:       &common.Address{},
+		})
+		first  = makeTx(nonce, 1, 1, 1, alice)
+		second = makeTx(nonce+1, 1, 1, 1, alice)
+	)
+	add := func(pool txpool.SubPool, tx *types.Transaction, want error) {
+		t.Helper()
+		if err := pool.Add([]*types.Transaction{tx}, true)[0]; !errors.Is(err, want) {
+			t.Fatalf("adding tx type %d nonce %d: got %v, want %v", tx.Type(), tx.Nonce(), err, want)
+		}
+	}
+
+	// A blob sender may be an authority, but cannot also send in legacy.
+	add(blobs, first, nil)
+	add(legacy, setCode, nil)
+	add(legacy, plain, txpool.ErrAlreadyReserved)
+	add(blobs, second, txpool.ErrInflightTxLimitReached)
+	add(blobs, makeTx(nonce, 3, 3, 3, alice), nil)
+
+	// Removing the authorization restores capacity. Two blobs block the auth.
+	legacy.Clear()
+	add(blobs, second, nil)
+	add(legacy, setCode, txpool.ErrAuthorityReserved)
+	blobs.SetGasTip(big.NewInt(2))
+	add(legacy, setCode, nil)
+	blobs.Clear()
+	blobs.SetGasTip(big.NewInt(1))
+
+	// An authorization arriving first allows one blob, including after Clear.
+	add(blobs, second, txpool.ErrOutOfOrderTxFromDelegated)
+	add(blobs, first, nil)
+	add(blobs, second, txpool.ErrInflightTxLimitReached)
+	blobs.Clear()
+	add(legacy, plain, nil)
+	add(blobs, first, txpool.ErrAlreadyReserved)
+	legacy.Clear()
+
+	// Buffered blobs own sender slots and promotion must not double-count.
+	add(blobs, second, nil)
+	add(blobs, second, txpool.ErrAlreadyKnown)
+	add(legacy, plain, txpool.ErrAlreadyReserved)
+	add(blobs, first, nil)
+	add(legacy, setCode, txpool.ErrAuthorityReserved)
+	blobs.Clear()
+	add(legacy, plain, nil)
+	legacy.Clear()
+
+	// On-chain delegation without a pooled authorization trims the sender
+	// to the current nonce, including when no block access list is available.
+	third := makeTx(nonce+2, 1, 1, 1, alice)
+	add(blobs, first, nil)
+	add(blobs, second, nil)
+	add(blobs, third, nil)
+	statedb.SetNonce(sender, nonce+1, tracing.NonceChangeUnspecified)
+	statedb.SetCode(sender, types.AddressToEIP7702Delegation(auth.Address), tracing.CodeChangeUnspecified)
+	var (
+		head   = chain.CurrentBlock()
+		header = types.CopyHeader(head)
+	)
+	header.Number.Add(header.Number, common.Big1)
+	chain.blocks = map[uint64]*types.Block{
+		header.Number.Uint64(): types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{setCode}}),
+	}
+	blobs.Reset(head, header)
+	if blobs.Has(first.Hash()) || !blobs.Has(second.Hash()) || blobs.Has(third.Hash()) {
+		t.Fatal("delegation did not trim the blob sender to its current nonce")
+	}
+	add(blobs, third, txpool.ErrInflightTxLimitReached)
+
+	// A deep reorg cannot rely on an incremental list of code changes.
+	deep := types.CopyHeader(header)
+	deep.Number.Add(deep.Number, big.NewInt(65))
+	statedb.SetCode(sender, types.AddressToEIP7851Delegation(auth.Address), tracing.CodeChangeUnspecified)
+	blobs.Reset(header, deep)
+	if blobs.Has(second.Hash()) {
+		t.Fatal("disabled sender retained its blob after a deep reorg")
+	}
+	// Once the key is restored, no stale sender reservation should remain.
+	statedb.SetCode(sender, nil, tracing.CodeChangeUnspecified)
+	statedb.SetNonce(sender, nonce, tracing.NonceChangeUnspecified)
+	add(legacy, plain, nil)
+}
+
 // TestSenderWithDisabledKey checks that an EIP-7851 delegation evicts pending
 // and gapped transactions, offloads included blobs to limbo, and prevents new
 // transactions from the disabled sender.
@@ -2070,7 +2172,7 @@ func TestSenderWithDisabledKey(t *testing.T) {
 	statedb.SetNonce(gapped, gappedNonce, tracing.NonceChangeUnspecified)
 	chain := &testBlockChain{config: params.MainnetChainConfig, basefee: uint256.NewInt(1), blobfee: uint256.NewInt(1), statedb: statedb}
 
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -2204,7 +2306,7 @@ func TestGetBlobs(t *testing.T) {
 		blobfee: uint256.NewInt(105),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -2508,7 +2610,7 @@ func benchmarkPoolPending(b *testing.B, datacap uint64) {
 			blobfee: uint256.NewInt(blobfee),
 			statedb: statedb,
 		}
-		pool = New(Config{Datadir: ""}, chain, nil)
+		pool = New(Config{Datadir: ""}, chain)
 	)
 
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
@@ -2584,7 +2686,7 @@ func TestGetCells(t *testing.T) {
 		blobfee: uint256.NewInt(params.BlobTxMinBlobGasprice),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}
@@ -2693,7 +2795,7 @@ func TestGetRLPCache(t *testing.T) {
 		blobfee: uint256.NewInt(params.BlobTxMinBlobGasprice),
 		statedb: statedb,
 	}
-	pool := New(Config{Datadir: storage}, chain, nil)
+	pool := New(Config{Datadir: storage}, chain)
 	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
 		t.Fatalf("failed to create blob pool: %v", err)
 	}

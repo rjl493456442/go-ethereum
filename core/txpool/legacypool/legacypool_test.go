@@ -23,8 +23,6 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand"
-	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -198,39 +196,8 @@ func setupPool() (*LegacyPool, *ecdsa.PrivateKey) {
 	return setupPoolWithConfig(params.TestChainConfig)
 }
 
-// reserver is a utility struct to sanity check that accounts are
-// properly reserved by the blobpool (no duplicate reserves or unreserves).
-type reserver struct {
-	accounts map[common.Address]struct{}
-	lock     sync.RWMutex
-}
-
 func newReserver() txpool.Reserver {
-	return &reserver{accounts: make(map[common.Address]struct{})}
-}
-
-func (r *reserver) Hold(addr common.Address) error {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if _, exists := r.accounts[addr]; exists {
-		panic("already reserved")
-	}
-	r.accounts[addr] = struct{}{}
-	return nil
-}
-
-func (r *reserver) Release(addr common.Address) error {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if _, exists := r.accounts[addr]; !exists {
-		panic("not reserved")
-	}
-	delete(r.accounts, addr)
-	return nil
-}
-
-func (r *reserver) Has(address common.Address) bool {
-	return false // reserver only supports a single pool
+	return txpool.NewReservationTracker().NewHandle(0)
 }
 
 func setupPoolWithConfig(config *params.ChainConfig) (*LegacyPool, *ecdsa.PrivateKey) {
@@ -290,23 +257,6 @@ func validatePoolInternals(pool *LegacyPool) error {
 		}
 		if nonce := pool.pendingNonces.get(addr); nonce != last+1 {
 			return fmt.Errorf("pending nonce mismatch: have %v, want %v", nonce, last+1)
-		}
-	}
-	// Ensure all auths in pool are tracked
-	for _, tx := range pool.all.txs {
-		for _, addr := range tx.SetCodeAuthorities() {
-			list := pool.all.auths[addr]
-			if i := slices.Index(list, tx.Hash()); i < 0 {
-				return fmt.Errorf("authority not tracked: addr %s, tx %s", addr, tx.Hash())
-			}
-		}
-	}
-	// Ensure all auths in pool have an associated tx.
-	for addr, hashes := range pool.all.auths {
-		for _, hash := range hashes {
-			if _, ok := pool.all.txs[hash]; !ok {
-				return fmt.Errorf("dangling authority, missing originating tx: addr %s, hash %s", addr, hash.Hex())
-			}
 		}
 	}
 	return nil
@@ -504,6 +454,14 @@ func TestInvalidTransactions(t *testing.T) {
 	}
 }
 
+// reserveTestTx accounts for transactions inserted directly by queue tests.
+func reserveTestTx(t testing.TB, pool *LegacyPool, addr common.Address) {
+	t.Helper()
+	if err := pool.reserver.Reserve(txpool.Reservation{Sender: addr}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQueue(t *testing.T) {
 	t.Parallel()
 
@@ -515,6 +473,7 @@ func TestQueue(t *testing.T) {
 	testAddBalance(pool, from, big.NewInt(1000))
 	<-pool.requestReset(nil, nil)
 
+	reserveTestTx(t, pool, from)
 	pool.enqueueTx(tx.Hash(), tx, true)
 	<-pool.requestPromoteExecutables(newAccountSet(pool.signer, from))
 	if len(pool.pending) != 1 {
@@ -524,6 +483,7 @@ func TestQueue(t *testing.T) {
 	tx = transaction(1, 100, key)
 	from, _ = deriveSender(tx)
 	testSetNonce(pool, from, 2)
+	reserveTestTx(t, pool, from)
 	pool.enqueueTx(tx.Hash(), tx, true)
 
 	<-pool.requestPromoteExecutables(newAccountSet(pool.signer, from))
@@ -548,6 +508,9 @@ func TestQueue2(t *testing.T) {
 	testAddBalance(pool, from, big.NewInt(1000))
 	pool.reset(nil, nil)
 
+	for range 3 {
+		reserveTestTx(t, pool, from)
+	}
 	pool.enqueueTx(tx1.Hash(), tx1, true)
 	pool.enqueueTx(tx2.Hash(), tx2, true)
 	pool.enqueueTx(tx3.Hash(), tx3, true)
@@ -628,7 +591,7 @@ func TestChainFork(t *testing.T) {
 	if _, err := pool.add(tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
-	pool.removeTx(tx.Hash(), true, true)
+	pool.removeTx(tx.Hash(), true)
 
 	// reset the pool's internal state
 	resetState()
@@ -756,6 +719,9 @@ func TestDropping(t *testing.T) {
 		tx11 = transaction(11, 200, key)
 		tx12 = transaction(12, 300, key)
 	)
+	for range 6 {
+		reserveTestTx(t, pool, account)
+	}
 	pool.all.Add(tx0)
 	pool.priced.Put(tx0)
 	pool.promoteTx(account, tx0.Hash(), tx0)
@@ -2627,8 +2593,70 @@ func TestSetCodeTransactions(t *testing.T) {
 			},
 		},
 		{
-			name:    "remove-hash-from-authority-tracker",
-			pending: 10,
+			// A queued transaction contributes to the sender count before promotion.
+			name:    "pending-and-queued-block-authorization",
+			pending: 1,
+			queued:  1,
+			run: func(name string) {
+				for _, nonce := range []uint64{0, 2} {
+					if err := pool.addRemoteSync(pricedTransaction(nonce, 100000, big.NewInt(1), keyA)); err != nil {
+						t.Fatalf("%s: %v", name, err)
+					}
+				}
+				if err := pool.addRemoteSync(setCodeTx(0, keyB, []unsignedAuth{{0, keyA}})); !errors.Is(err, txpool.ErrAuthorityReserved) {
+					t.Fatalf("%s: unexpected authorization result: %v", name, err)
+				}
+			},
+		},
+		{
+			// An underpriced replacement must restore the original authority set.
+			name:    "rollback-failed-authorization-replacement",
+			pending: 4,
+			run: func(name string) {
+				if err := pool.addRemoteSync(setCodeTx(0, keyA, []unsignedAuth{{0, keyB}})); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if err := pool.addRemoteSync(setCodeTx(0, keyA, []unsignedAuth{{0, keyC}})); !errors.Is(err, txpool.ErrReplaceUnderpriced) {
+					t.Fatalf("%s: unexpected replacement result: %v", name, err)
+				}
+
+				// The original authorization still limits B to a single transaction.
+				if err := pool.addRemoteSync(pricedTransaction(0, 100000, big.NewInt(1), keyB)); err != nil {
+					t.Fatalf("%s: first transaction from B: %v", name, err)
+				}
+				if err := pool.addRemoteSync(pricedTransaction(1, 100000, big.NewInt(1), keyB)); !errors.Is(err, txpool.ErrInflightTxLimitReached) {
+					t.Fatalf("%s: second transaction from B: have %v, want %v", name, err, txpool.ErrInflightTxLimitReached)
+				}
+
+				// The rejected authorization must not restrict C.
+				for nonce := range uint64(2) {
+					if err := pool.addRemoteSync(pricedTransaction(nonce, 100000, big.NewInt(1), keyC)); err != nil {
+						t.Fatalf("%s: transaction from C at nonce %d: %v", name, nonce, err)
+					}
+				}
+			},
+		},
+		{
+			// A delegation learned from the head applies to both pending and queued transactions.
+			name:    "trim-newly-delegated-sender",
+			pending: 1,
+			run: func(name string) {
+				for _, nonce := range []uint64{0, 1, 3} {
+					if err := pool.addRemoteSync(pricedTransaction(nonce, 100000, big.NewInt(1), keyA)); err != nil {
+						t.Fatalf("%s: %v", name, err)
+					}
+				}
+				statedb.SetCode(addrA, types.AddressToEIP7702Delegation(addrB), tracing.CodeChangeUnspecified)
+				pool.Reset(nil, nil)
+				if pool.Nonce(addrA) != 1 {
+					t.Fatalf("%s: wrong pending nonce %d", name, pool.Nonce(addrA))
+				}
+				statedb.SetCode(addrA, nil, tracing.CodeChangeUnspecified)
+			},
+		},
+		{
+			name:    "release-multiple-authorities",
+			pending: 15,
 			run: func(name string) {
 				var keys []*ecdsa.PrivateKey
 				for i := 0; i < 30; i++ {
@@ -2637,18 +2665,33 @@ func TestSetCodeTransactions(t *testing.T) {
 					addr := crypto.PubkeyToAddress(key.PublicKey)
 					testAddBalance(pool, addr, big.NewInt(params.Ether))
 				}
-				// Create a transactions with 3 unique auths so the lookup's auth map is
-				// filled with addresses.
+				// Each transaction references three distinct authorities.
 				for i := 0; i < 30; i += 3 {
 					if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, uint256.NewInt(10), uint256.NewInt(3), keys[i], []unsignedAuth{{0, keys[i]}, {0, keys[i+1]}, {0, keys[i+2]}})); err != nil {
 						t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 					}
 				}
-				// Replace one of the transactions with a normal transaction so that the
-				// original hash is removed from the tracker. The hash should be
-				// associated with 3 different authorities.
+				// A replacement releases all three references together.
 				if err := pool.addRemoteSync(pricedTransaction(0, 100000, big.NewInt(1000), keys[0])); err != nil {
 					t.Fatalf("%s: failed to replace with remote transaction: %v", name, err)
+				}
+
+				// The replacement already occupies nonce zero for the first sender.
+				for _, key := range keys[1:3] {
+					if err := pool.addRemoteSync(pricedTransaction(0, 100000, big.NewInt(1), key)); err != nil {
+						t.Fatalf("%s: first transaction: %v", name, err)
+					}
+				}
+				// All three former authorities can now send a second transaction.
+				for _, key := range keys[:3] {
+					if err := pool.addRemoteSync(pricedTransaction(1, 100000, big.NewInt(1), key)); err != nil {
+						t.Fatalf("%s: second transaction from %s: %v", name, crypto.PubkeyToAddress(key.PublicKey), err)
+					}
+				}
+
+				// A separate self-authorization must still limit its sender.
+				if err := pool.addRemoteSync(pricedTransaction(1, 100000, big.NewInt(1), keys[3])); !errors.Is(err, txpool.ErrInflightTxLimitReached) {
+					t.Fatalf("%s: unrelated authority: have %v, want %v", name, err, txpool.ErrInflightTxLimitReached)
 				}
 			},
 		},
@@ -2792,6 +2835,7 @@ func benchmarkFuturePromotion(b *testing.B, size int) {
 
 	for i := 0; i < size; i++ {
 		tx := transaction(uint64(1+i), 100000, key)
+		reserveTestTx(b, pool, account)
 		pool.enqueueTx(tx.Hash(), tx, true)
 	}
 	// Benchmark the speed of pool validation

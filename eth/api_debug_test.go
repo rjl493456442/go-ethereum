@@ -392,7 +392,7 @@ func TestDebugAPI_ClearTxpool(t *testing.T) {
 	txconfig := legacypool.DefaultConfig
 	txconfig.Journal = "" // Don't litter the disk with test journals
 
-	blobPool := blobpool.New(blobpool.Config{Datadir: ""}, chain, nil)
+	blobPool := blobpool.New(blobpool.Config{Datadir: ""}, chain)
 	legacyPool := legacypool.New(txconfig, chain)
 	pool, _ := txpool.New(txconfig.PriceLimit, chain, []txpool.SubPool{legacyPool, blobPool})
 

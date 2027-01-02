@@ -17,11 +17,12 @@
 package txpool
 
 import (
-	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 )
@@ -35,104 +36,170 @@ var (
 	reservationsGaugeName = "txpool/reservations"
 )
 
-// ReservationTracker is a struct shared between different subpools. It is used to reserve
-// the account and ensure that one address cannot initiate transactions, authorizations,
-// and other state-changing behaviors in different pools at the same time.
+// Reservation describes the account effects of one transaction. Subpools
+// derive these facts under their own lock before attempting admission.
+type Reservation struct {
+	Sender      common.Address
+	Authorities []common.Address // Unique pending authorizations, independent of sender ownership
+	Delegated   bool             // Sender has an on-chain delegation
+	NonceGap    bool             // Nonce differs from the sender's current state nonce
+	Replacing   bool             // Replaces a transaction at the same sender and nonce
+}
+
+// NewReservation combines the sender's state at the subpool's head with the
+// transaction's authorities (nil if none) and same-nonce replacement status.
+func NewReservation(statedb *state.StateDB, sender common.Address, nonce uint64, authorities []common.Address, replacing bool) Reservation {
+	_, delegated := SenderStatus(statedb, sender)
+	return Reservation{
+		Sender:      sender,
+		Authorities: authorities,
+		Delegated:   delegated,
+		NonceGap:    nonce != statedb.GetNonce(sender),
+		Replacing:   replacing,
+	}
+}
+
+// IsSelfAuthorization reports whether the sender signed an authorization
+// included in this transaction.
+func (tx Reservation) IsSelfAuthorization() bool {
+	return slices.Contains(tx.Authorities, tx.Sender)
+}
+
+// Reserver coordinates admission across subpools without acquiring their locks.
+type Reserver interface {
+	// Reserve checks and records the sender and all authorities atomically.
+	// On failure the caller must leave the transaction out of the pool.
+	Reserve(tx Reservation) error
+
+	// Release undoes a successful reservation on rejection or removal.
+	// Replacements release the old transaction once the new one succeeds.
+	Release(sender common.Address, authorities []common.Address)
+}
+
+type senderReservation struct {
+	owner int // Subpool ID
+	count int // Transactions held by the owner
+}
+
+// ReservationTracker keeps exclusive sender ownership separate from shared
+// authorization references. An authority need not have a sender reservation.
 type ReservationTracker struct {
-	accounts map[common.Address]int
-	lock     sync.RWMutex
+	lock        sync.Mutex
+	senders     map[common.Address]senderReservation
+	authorities map[common.Address]int
 }
 
 // NewReservationTracker initializes the account reservation tracker.
 func NewReservationTracker() *ReservationTracker {
 	return &ReservationTracker{
-		accounts: make(map[common.Address]int),
+		senders:     make(map[common.Address]senderReservation),
+		authorities: make(map[common.Address]int),
 	}
 }
 
-// NewHandle creates a named handle on the ReservationTracker. The handle
-// identifies the subpool so ownership of reservations can be determined.
+// NewHandle binds reservations to a single subpool.
 func (r *ReservationTracker) NewHandle(id int) *ReservationHandle {
-	return &ReservationHandle{r, id}
+	return &ReservationHandle{
+		tracker: r,
+		id:      id,
+	}
 }
 
-// Reserver is an interface for creating and releasing owned reservations in the
-// ReservationTracker struct, which is shared between subpools.
-type Reserver interface {
-	// Hold attempts to reserve the specified account address for the given pool.
-	// Returns an error if the account is already reserved.
-	Hold(addr common.Address) error
-
-	// Release attempts to release the reservation for the specified account.
-	// Returns an error if the address is not reserved or is reserved by another pool.
-	Release(addr common.Address) error
-
-	// Has returns a flag indicating if the address has been reserved by a pool
-	// other than one with the current Reserver handle.
-	Has(address common.Address) bool
-}
-
-// ReservationHandle is a named handle on ReservationTracker. It is held by subpools to
-// make reservations for accounts it is tracking. The id is used to determine
-// which pool owns an address and disallows non-owners to hold or release
-// addresses it doesn't own.
+// ReservationHandle identifies the subpool making a reservation.
 type ReservationHandle struct {
 	tracker *ReservationTracker
 	id      int
 }
 
-// Hold implements the Reserver interface.
-func (h *ReservationHandle) Hold(addr common.Address) error {
-	h.tracker.lock.Lock()
-	defer h.tracker.lock.Unlock()
+// Reserve implements Reserver.
+func (h *ReservationHandle) Reserve(tx Reservation) error {
+	r := h.tracker
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
-	// Double reservations are forbidden even from the same pool to
-	// avoid subtle bugs in the long term.
-	owner, exists := h.tracker.accounts[addr]
-	if exists {
-		if owner == h.id {
-			log.Error("pool attempted to reserve already-owned address", "address", addr)
-			return nil // Ignore fault to give the pool a chance to recover while the bug gets fixed
-		}
+	// Only senders are exclusive. An authority may send in any one subpool.
+	sender := r.senders[tx.Sender]
+	if sender.count > 0 && sender.owner != h.id {
 		return ErrAlreadyReserved
 	}
-	h.tracker.accounts[addr] = h.id
-	if metrics.Enabled() {
-		m := fmt.Sprintf("%s/%d", reservationsGaugeName, h.id)
-		metrics.GetOrRegisterGauge(m, nil).Inc(1)
+
+	// A call to delegated code can drain the sender's balance and invalidate
+	// multiple transactions at once. Limit the sender to one in-flight
+	// transaction in each of the following cases.
+	//
+	//  1. The sender already has an EIP-7702 delegation at the current head.
+	//  2. A transaction in any subpool already carries an authorization
+	//     signed by the sender.
+	//  3. This transaction carries the sender's own authorization.
+	if tx.Delegated || r.authorities[tx.Sender] > 0 || tx.IsSelfAuthorization() {
+		// A same-nonce replacement preserves the count. It is only safe
+		// when the transaction being replaced is the sender's only one.
+		if sender.count > 1 || (sender.count == 1 && !tx.Replacing) {
+			return ErrInflightTxLimitReached
+		}
+		// A future nonce would occupy the only slot and prevent the
+		// sender from filling the gap.
+		if tx.NonceGap {
+			return ErrOutOfOrderTxFromDelegated
+		}
+	}
+
+	// If an authority already has more than one transaction as a sender in
+	// any subpool, reject the incoming authorization transaction and leave
+	// the existing transactions intact.
+	for _, addr := range tx.Authorities {
+		if r.senders[addr].count > 1 {
+			return ErrAuthorityReserved
+		}
+	}
+
+	// Keep the old reservation until a replacement succeeds. Either the old
+	// or new transaction will be released before the subpool unlocks.
+	if sender.count == 0 {
+		sender.owner = h.id
+		h.updateGauge(1)
+	}
+	sender.count++
+	r.senders[tx.Sender] = sender
+	for _, addr := range tx.Authorities {
+		r.authorities[addr]++
 	}
 	return nil
 }
 
-// Release implements the Reserver interface.
-func (h *ReservationHandle) Release(addr common.Address) error {
-	h.tracker.lock.Lock()
-	defer h.tracker.lock.Unlock()
+// Release implements Reserver.
+func (h *ReservationHandle) Release(addr common.Address, authorities []common.Address) {
+	r := h.tracker
+	r.lock.Lock()
+	defer r.lock.Unlock()
 
-	// Ensure subpools only attempt to unreserve their own owned addresses,
-	// otherwise flag as a programming error.
-	owner, exists := h.tracker.accounts[addr]
-	if !exists {
-		log.Error("pool attempted to unreserve non-reserved address", "address", addr)
-		return errors.New("address not reserved")
+	sender := r.senders[addr]
+	if sender.count == 0 || sender.owner != h.id {
+		log.Error("Subpool released an unowned sender", "address", addr, "pool", h.id)
+		return
 	}
-	if owner != h.id {
-		log.Error("pool attempted to unreserve non-owned address", "address", addr)
-		return errors.New("address not owned")
+	sender.count--
+	if sender.count == 0 {
+		delete(r.senders, addr)
+		h.updateGauge(-1)
+	} else {
+		r.senders[addr] = sender
 	}
-	delete(h.tracker.accounts, addr)
-	if metrics.Enabled() {
-		m := fmt.Sprintf("%s/%d", reservationsGaugeName, h.id)
-		metrics.GetOrRegisterGauge(m, nil).Dec(1)
+	for _, auth := range authorities {
+		switch r.authorities[auth] {
+		case 0:
+			log.Error("Subpool released an untracked authority", "address", auth, "pool", h.id)
+		case 1:
+			delete(r.authorities, auth)
+		default:
+			r.authorities[auth]--
+		}
 	}
-	return nil
 }
 
-// Has implements the Reserver interface.
-func (h *ReservationHandle) Has(address common.Address) bool {
-	h.tracker.lock.RLock()
-	defer h.tracker.lock.RUnlock()
-
-	id, exists := h.tracker.accounts[address]
-	return exists && id != h.id
+func (h *ReservationHandle) updateGauge(delta int64) {
+	if metrics.Enabled() {
+		name := fmt.Sprintf("%s/%d", reservationsGaugeName, h.id)
+		metrics.GetOrRegisterGauge(name, nil).Inc(delta)
+	}
 }

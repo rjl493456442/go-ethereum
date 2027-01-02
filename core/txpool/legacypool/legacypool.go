@@ -61,14 +61,9 @@ var (
 	// another remote transaction.
 	ErrTxPoolOverflow = errors.New("txpool is full")
 
-	// ErrOutOfOrderTxFromDelegated is returned when the transaction with gapped
-	// nonce received from the accounts with delegation or pending delegation.
-	ErrOutOfOrderTxFromDelegated = errors.New("gapped-nonce tx from delegated accounts")
-
-	// ErrAuthorityReserved is returned if a transaction has an authorization
-	// signed by an address which already has in-flight transactions known to the
-	// pool.
-	ErrAuthorityReserved = errors.New("authority already reserved")
+	// Keep the original error names for callers of the legacy pool.
+	ErrOutOfOrderTxFromDelegated = txpool.ErrOutOfOrderTxFromDelegated
+	ErrAuthorityReserved         = txpool.ErrAuthorityReserved
 
 	// ErrFutureReplacePending is returned if a future transaction replaces a pending
 	// one. Future transactions should only be able to replace other future transactions.
@@ -213,19 +208,9 @@ func (config *Config) sanitize() Config {
 // current state) and future transactions. Transactions move between those
 // two states over time as they are received and processed.
 //
-// In addition to tracking transactions, the pool also tracks a set of pending SetCode
-// authorizations (EIP7702). This helps minimize number of transactions that can be
-// trivially churned in the pool. As a standard rule, any account with a deployed
-// delegation or an in-flight authorization to deploy a delegation will only be allowed a
-// single transaction slot instead of the standard number. This is due to the possibility
-// of the account being sweeped by an unrelated account.
-//
-// Because SetCode transactions can have many authorizations included, we avoid explicitly
-// checking their validity to save the state lookup. So long as the encompassing
-// transaction is valid, the authorization will be accepted and tracked by the pool. In
-// case the pool is tracking a pending / queued transaction from a specific account, it
-// will reject new transactions with delegations from that account with standard in-flight
-// transactions.
+// Pending and queued transactions share the same account reservations.
+// Recoverable EIP-7702 authorities count even if their authorizations would
+// be skipped during execution. This avoids state lookups for each authority.
 type LegacyPool struct {
 	config      Config
 	chainconfig *params.ChainConfig
@@ -238,7 +223,7 @@ type LegacyPool struct {
 	currentHead   atomic.Pointer[types.Header] // Current head of the blockchain
 	currentState  *state.StateDB               // Current state in the blockchain head
 	pendingNonces *noncer                      // Pending state tracking virtual nonces
-	reserver      txpool.Reserver              // Address reserver to ensure exclusivity across subpools
+	reserver      txpool.Reserver              // Shared sender and authority accounting
 
 	pending map[common.Address]*list // All currently processable transactions
 	size    *pendingSize             // Count of the pending transactions, kept by their lists
@@ -310,7 +295,6 @@ func (pool *LegacyPool) FilterType(kind byte) bool {
 // head to allow balance / nonce checks. The internal
 // goroutines will be spun up and the pool deemed operational afterwards.
 func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.Reserver) error {
-	// Set the address reserver to request exclusive access to pooled accounts
 	pool.reserver = reserver
 
 	// Set the basic pool parameters
@@ -375,7 +359,7 @@ func (pool *LegacyPool) loop() {
 		case <-evict.C:
 			pool.mu.Lock()
 			for _, hash := range pool.queue.evictList() {
-				pool.removeTx(hash, true, true)
+				pool.removeTx(hash, true)
 			}
 			pool.mu.Unlock()
 		}
@@ -425,7 +409,7 @@ func (pool *LegacyPool) SetGasTip(tip *big.Int) {
 		// pool.priced is sorted by GasFeeCap, so we have to iterate through pool.all instead
 		drop := pool.all.TxsBelowTip(tip)
 		for _, tx := range drop {
-			pool.removeTx(tx.Hash(), false, true)
+			pool.removeTx(tx.Hash(), false)
 		}
 		pool.priced.Removed(len(drop))
 	}
@@ -557,74 +541,7 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 			return nil
 		},
 	}
-	if err := txpool.ValidateTransactionWithState(tx, pool.signer, opts); err != nil {
-		return err
-	}
-	return pool.validateAuth(tx)
-}
-
-// checkDelegationLimit determines if the tx sender is delegated or has a
-// pending delegation, and if so, ensures they have at most one in-flight
-// **executable** transaction, e.g. disallow stacked and gapped transactions
-// from the account.
-func (pool *LegacyPool) checkDelegationLimit(tx *types.Transaction) error {
-	from, _ := types.Sender(pool.signer, tx) // validated
-
-	// Short circuit if the sender has neither delegation nor pending delegation.
-	if pool.currentState.GetCodeHash(from) == types.EmptyCodeHash && !pool.all.hasAuth(from) {
-		return nil
-	}
-	pending := pool.pending[from]
-	if pending == nil {
-		// Transaction with gapped nonce is not supported for delegated accounts
-		if pool.pendingNonces.get(from) != tx.Nonce() {
-			return ErrOutOfOrderTxFromDelegated
-		}
-		return nil
-	}
-	// Transaction replacement is supported
-	if pending.Contains(tx.Nonce()) {
-		return nil
-	}
-	return txpool.ErrInflightTxLimitReached
-}
-
-// validateAuth verifies that the transaction complies with code authorization
-// restrictions brought by SetCode transaction type.
-func (pool *LegacyPool) validateAuth(tx *types.Transaction) error {
-	// Allow at most one in-flight tx for delegated accounts or those with a
-	// pending authorization.
-	if err := pool.checkDelegationLimit(tx); err != nil {
-		return err
-	}
-	// For symmetry, allow at most one in-flight tx for any authority with a
-	// pending transaction.
-	if auths := tx.SetCodeAuthorities(); len(auths) > 0 {
-		for _, auth := range auths {
-			var count int
-			if pending := pool.pending[auth]; pending != nil {
-				count += pending.Len()
-			}
-			if queue, ok := pool.queue.get(auth); ok {
-				count += queue.Len()
-			}
-			if count > 1 {
-				return ErrAuthorityReserved
-			}
-			// Because there is no exclusive lock held between different subpools
-			// when processing transactions, the SetCode transaction may be accepted
-			// while other transactions with the same sender address are also
-			// accepted simultaneously in the other pools.
-			//
-			// This scenario is considered acceptable, as the rule primarily ensures
-			// that attackers cannot easily stack a SetCode transaction when the sender
-			// is reserved by other pools.
-			if pool.reserver.Has(auth) {
-				return ErrAuthorityReserved
-			}
-		}
-	}
-	return nil
+	return txpool.ValidateTransactionWithState(tx, pool.signer, opts)
 }
 
 // add validates a transaction and inserts it into the non-executable queue for later
@@ -645,31 +562,26 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		invalidTxMeter.Mark(1)
 		return false, err
 	}
-	// already validated by this point
-	from, _ := types.Sender(pool.signer, tx)
 
-	// If the address is not yet known, request exclusivity to track the account
-	// only by this subpool until all transactions are evicted
+	// Reserve before evicting anything. A replacement keeps the old transaction
+	// reserved until it is removed, even if eviction selects it first.
 	var (
-		_, hasPending = pool.pending[from]
-		_, hasQueued  = pool.queue.get(from)
+		from, _     = types.Sender(pool.signer, tx) // Already validated
+		nonce       = tx.Nonce()
+		pending     = pool.pending[from]
+		queued, _   = pool.queue.get(from)
+		replacing   = (pending != nil && pending.Contains(nonce)) || (queued != nil && queued.Contains(nonce))
+		reservation = txpool.NewReservation(pool.currentState, from, nonce, tx.SetCodeAuthorities(), replacing)
 	)
-	if !hasPending && !hasQueued {
-		if err := pool.reserver.Hold(from); err != nil {
-			return false, err
-		}
-		defer func() {
-			// If the transaction is rejected by some post-validation check, remove
-			// the lock on the reservation set.
-			//
-			// Note, `err` here is the named error return, which will be initialized
-			// by a return statement before running deferred methods. Take care with
-			// removing or subscoping err as it will break this clause.
-			if err != nil {
-				pool.reserver.Release(from)
-			}
-		}()
+	if err := pool.reserver.Reserve(reservation); err != nil {
+		return false, err
 	}
+	defer func() {
+		if err != nil {
+			pool.reserver.Release(from, reservation.Authorities)
+		}
+	}()
+
 	// If the transaction pool is full, discard underpriced transactions
 	if uint64(pool.all.Slots()+numSlots(tx)) > pool.config.GlobalSlots+pool.config.GlobalQueue {
 		// If the new transaction is underpriced, don't accept it
@@ -724,9 +636,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 			log.Trace("Discarding freshly underpriced transaction", "hash", tx.Hash(), "gasTipCap", tx.GasTipCap(), "gasFeeCap", tx.GasFeeCap())
 			underpricedTxMeter.Mark(1)
 
-			sender, _ := types.Sender(pool.signer, tx)
-			dropped := pool.removeTx(tx.Hash(), false, sender != from) // Don't unreserve the sender of the tx being added if last from the acc
-
+			dropped := pool.removeTx(tx.Hash(), false)
 			pool.changesSinceReorg += dropped
 		}
 	}
@@ -741,7 +651,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		}
 		// New transaction is better, replace old one
 		if old != nil {
-			pool.all.Remove(old.Hash())
+			pool.untrack(old.Hash())
 			pool.priced.Removed(1)
 			pendingReplaceMeter.Mark(1)
 		}
@@ -797,7 +707,7 @@ func (pool *LegacyPool) enqueueTx(hash common.Hash, tx *types.Transaction, addAl
 		return false, err
 	}
 	if replaced != nil {
-		pool.removeTx(*replaced, true, true)
+		pool.removeTx(*replaced, true)
 	}
 	// If the transaction isn't in lookup set but it's expected to be there,
 	// show the error log.
@@ -826,14 +736,14 @@ func (pool *LegacyPool) promoteTx(addr common.Address, hash common.Hash, tx *typ
 	inserted, old := list.Add(tx, pool.config.PriceBump)
 	if !inserted {
 		// An older transaction was better, discard this
-		pool.all.Remove(hash)
+		pool.untrack(hash)
 		pool.priced.Removed(1)
 		pendingDiscardMeter.Mark(1)
 		return false
 	}
 	// Otherwise discard any previous transaction and mark this
 	if old != nil {
-		pool.all.Remove(old.Hash())
+		pool.untrack(old.Hash())
 		pool.priced.Removed(1)
 		pendingReplaceMeter.Mark(1)
 	} else {
@@ -1009,39 +919,33 @@ func (pool *LegacyPool) Has(hash common.Hash) bool {
 	return pool.all.Get(hash) != nil
 }
 
+// untrack releases a transaction only when it leaves the pool. Promotions
+// and demotions preserve the reservation.
+func (pool *LegacyPool) untrack(hash common.Hash) *types.Transaction {
+	tx := pool.all.Remove(hash)
+	if tx != nil {
+		pool.release(tx)
+	}
+	return tx
+}
+
+func (pool *LegacyPool) release(tx *types.Transaction) {
+	from, _ := types.Sender(pool.signer, tx)
+	pool.reserver.Release(from, tx.SetCodeAuthorities())
+}
+
 // removeTx removes a single transaction from the queue, moving all subsequent
 // transactions back to the future queue.
 //
-// In unreserve is false, the account will not be relinquished to the main txpool
-// even if there are no more references to it. This is used to handle a race when
-// a tx being added, and it evicts a previously scheduled tx from the same account,
-// which could lead to a premature release of the lock.
-//
 // Returns the number of transactions removed from the pending queue.
-func (pool *LegacyPool) removeTx(hash common.Hash, outofbound bool, unreserve bool) int {
-	// Fetch the transaction we wish to delete
-	tx := pool.all.Get(hash)
+func (pool *LegacyPool) removeTx(hash common.Hash, outofbound bool) int {
+	// Remove the transaction from the lookup and release its reservation.
+	tx := pool.untrack(hash)
 	if tx == nil {
 		return 0
 	}
 	addr, _ := types.Sender(pool.signer, tx) // already validated during insertion
 
-	// If after deletion there are no more transactions belonging to this account,
-	// relinquish the address reservation. It's a bit convoluted do this, via a
-	// defer, but it's safer vs. the many return pathways.
-	if unreserve {
-		defer func() {
-			var (
-				_, hasPending = pool.pending[addr]
-				_, hasQueued  = pool.queue.get(addr)
-			)
-			if !hasPending && !hasQueued {
-				pool.reserver.Release(addr)
-			}
-		}()
-	}
-	// Remove it from the list of known transactions
-	pool.all.Remove(hash)
 	if outofbound {
 		pool.priced.Removed(1)
 	}
@@ -1201,7 +1105,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 					return true
 				})
 				for _, hash := range hashes {
-					pool.removeTx(hash, true, true)
+					pool.removeTx(hash, true)
 				}
 			}
 		}
@@ -1375,7 +1279,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 // invalidated transactions (low nonce, low balance) are deleted.
 func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.Transaction {
 	gasLimit := pool.currentHead.Load().GasLimit
-	promotable, dropped, removedAddresses := pool.queue.promoteExecutables(accounts, gasLimit, pool.currentState, pool.pendingNonces)
+	promotable, dropped := pool.queue.promoteExecutables(accounts, gasLimit, pool.currentState, pool.pendingNonces)
 
 	// promote all promotable transactions
 	promoted := make([]*types.Transaction, 0, len(promotable))
@@ -1388,17 +1292,10 @@ func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.T
 
 	// remove all removable transactions
 	for _, hash := range dropped {
-		pool.all.Remove(hash)
+		pool.untrack(hash)
 	}
 	pool.priced.Removed(len(dropped))
 
-	// release all accounts that have no more transactions in the pool
-	for _, addr := range removedAddresses {
-		_, hasPending := pool.pending[addr]
-		if !hasPending {
-			pool.reserver.Release(addr)
-		}
-	}
 	return promoted
 }
 
@@ -1440,7 +1337,7 @@ func (pool *LegacyPool) truncatePending() {
 					for _, tx := range caps {
 						// Drop the transaction from the global pools too
 						hash := tx.Hash()
-						pool.all.Remove(hash)
+						pool.untrack(hash)
 
 						// Update the account nonce to the dropped transaction
 						pool.pendingNonces.setIfLower(offenders[i], tx.Nonce())
@@ -1465,7 +1362,7 @@ func (pool *LegacyPool) truncatePending() {
 				for _, tx := range caps {
 					// Drop the transaction from the global pools too
 					hash := tx.Hash()
-					pool.all.Remove(hash)
+					pool.untrack(hash)
 
 					// Update the account nonce to the dropped transaction
 					pool.pendingNonces.setIfLower(addr, tx.Nonce())
@@ -1482,20 +1379,13 @@ func (pool *LegacyPool) truncatePending() {
 
 // truncateQueue drops the oldest transactions in the queue if the pool is above the global queue limit.
 func (pool *LegacyPool) truncateQueue() {
-	removed, removedAddresses := pool.queue.truncate()
+	removed := pool.queue.truncate()
 
 	// Remove all removable transactions from the lookup and global price list
 	for _, hash := range removed {
-		pool.all.Remove(hash)
+		pool.untrack(hash)
 	}
 	pool.priced.Removed(len(removed))
-
-	for _, addr := range removedAddresses {
-		_, hasPending := pool.pending[addr]
-		if !hasPending {
-			pool.reserver.Release(addr)
-		}
-	}
 }
 
 // demoteUnexecutables removes invalid and processed transactions from the pools
@@ -1511,22 +1401,17 @@ func (pool *LegacyPool) demoteUnexecutables() {
 	for addr, list := range pool.pending {
 		nonce := pool.currentState.GetNonce(addr)
 
-		// Drop all transactions that are deemed too old (low nonce), and all of
-		// them if the sender can no longer send transactions
-		olds := list.Forward(nonce)
-		if !txpool.IsEOA(pool.currentState, addr) {
-			olds = append(olds, list.Cap(0)...)
-		}
+		olds := list.filterSender(pool.currentState, addr, nonce)
 		for _, tx := range olds {
 			hash := tx.Hash()
-			pool.all.Remove(hash)
+			pool.untrack(hash)
 			log.Trace("Removed unexecutable pending transaction", "hash", hash)
 		}
 		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
 		drops, invalids := list.Filter(pool.currentState.GetBalance(addr), gasLimit)
 		for _, tx := range drops {
 			hash := tx.Hash()
-			pool.all.Remove(hash)
+			pool.untrack(hash)
 			log.Trace("Removed unpayable pending transaction", "hash", hash)
 		}
 		pendingNofundsMeter.Mark(int64(len(drops)))
@@ -1557,9 +1442,6 @@ func (pool *LegacyPool) demoteUnexecutables() {
 		if list.Empty() {
 			delete(pool.pending, addr)
 			pendingAddrsGauge.Dec(1)
-			if _, ok := pool.queue.get(addr); !ok {
-				pool.reserver.Release(addr)
-			}
 		}
 	}
 }
@@ -1626,15 +1508,12 @@ type lookup struct {
 	slots int
 	lock  sync.RWMutex
 	txs   map[common.Hash]*types.Transaction
-
-	auths map[common.Address][]common.Hash // All accounts with a pooled authorization
 }
 
 // newLookup returns a new lookup structure.
 func newLookup() *lookup {
 	return &lookup{
-		txs:   make(map[common.Hash]*types.Transaction),
-		auths: make(map[common.Address][]common.Hash),
+		txs: make(map[common.Hash]*types.Transaction),
 	}
 }
 
@@ -1685,24 +1564,22 @@ func (t *lookup) Add(tx *types.Transaction) {
 	slotsGauge.Update(int64(t.slots))
 
 	t.txs[tx.Hash()] = tx
-	t.addAuthorities(tx)
 }
 
-// Remove removes a transaction from the lookup.
-func (t *lookup) Remove(hash common.Hash) {
+// Remove removes and returns the transaction, or nil if it was absent.
+func (t *lookup) Remove(hash common.Hash) *types.Transaction {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
 	tx, ok := t.txs[hash]
 	if !ok {
-		log.Error("No transaction found to be deleted", "hash", hash)
-		return
+		return nil
 	}
-	t.removeAuthorities(tx)
 	t.slots -= numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
 
 	delete(t.txs, hash)
+	return tx
 }
 
 // Clear resets the lookup structure, removing all stored entries.
@@ -1712,7 +1589,6 @@ func (t *lookup) Clear() {
 
 	t.slots = 0
 	t.txs = make(map[common.Hash]*types.Transaction)
-	t.auths = make(map[common.Address][]common.Hash)
 }
 
 // TxsBelowTip finds all remote transactions below the given tip threshold.
@@ -1725,53 +1601,6 @@ func (t *lookup) TxsBelowTip(threshold *big.Int) types.Transactions {
 		return true
 	})
 	return found
-}
-
-// addAuthorities tracks the supplied tx in relation to each authority it
-// specifies.
-func (t *lookup) addAuthorities(tx *types.Transaction) {
-	for _, addr := range tx.SetCodeAuthorities() {
-		list, ok := t.auths[addr]
-		if !ok {
-			list = []common.Hash{}
-		}
-		if slices.Contains(list, tx.Hash()) {
-			// Don't add duplicates.
-			continue
-		}
-		list = append(list, tx.Hash())
-		t.auths[addr] = list
-	}
-}
-
-// removeAuthorities stops tracking the supplied tx in relation to its
-// authorities.
-func (t *lookup) removeAuthorities(tx *types.Transaction) {
-	hash := tx.Hash()
-	for _, addr := range tx.SetCodeAuthorities() {
-		list := t.auths[addr]
-		// Remove tx from tracker.
-		if i := slices.Index(list, hash); i >= 0 {
-			list = append(list[:i], list[i+1:]...)
-		} else {
-			log.Error("Authority with untracked tx", "addr", addr, "hash", hash)
-		}
-		if len(list) == 0 {
-			// If list is newly empty, delete it entirely.
-			delete(t.auths, addr)
-			continue
-		}
-		t.auths[addr] = list
-	}
-}
-
-// hasAuth returns a flag indicating whether there are pending authorizations
-// from the specified address.
-func (t *lookup) hasAuth(addr common.Address) bool {
-	t.lock.RLock()
-	defer t.lock.RUnlock()
-
-	return len(t.auths[addr]) > 0
 }
 
 // numSlots calculates the number of slots needed for a single transaction.
@@ -1788,29 +1617,10 @@ func (pool *LegacyPool) Clear() {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
 
-	// unreserve each tracked account. Ideally, we could just clear the
-	// reservation map in the parent txpool context. However, if we clear in
-	// parent context, to avoid exposing the subpool lock, we have to lock the
-	// reservations and then lock each subpool.
-	//
-	// This creates the potential for a deadlock situation:
-	//
-	// * TxPool.Clear locks the reservations
-	// * a new transaction is received which locks the subpool mutex
-	// * TxPool.Clear attempts to lock subpool mutex
-	//
-	// The transaction addition may attempt to reserve the sender addr which
-	// can't happen until Clear releases the reservation lock. Clear cannot
-	// acquire the subpool lock until the transaction addition is completed.
-
-	for addr := range pool.pending {
-		if _, ok := pool.queue.get(addr); !ok {
-			pool.reserver.Release(addr)
-		}
-	}
-	for _, addr := range pool.queue.addresses() {
-		pool.reserver.Release(addr)
-	}
+	pool.all.Range(func(_ common.Hash, tx *types.Transaction) bool {
+		pool.release(tx)
+		return true
+	})
 	pool.all.Clear()
 	pool.priced.Reheap()
 	pool.pending = make(map[common.Address]*list)
@@ -1824,10 +1634,4 @@ func (pool *LegacyPool) Clear() {
 	slotsGauge.Update(0)
 	pendingAddrsGauge.Update(0)
 	queuedAddrsGauge.Update(0)
-}
-
-// HasPendingAuth returns a flag indicating whether there are pending
-// authorizations from the specific address cached in the pool.
-func (pool *LegacyPool) HasPendingAuth(addr common.Address) bool {
-	return pool.all.hasAuth(addr)
 }

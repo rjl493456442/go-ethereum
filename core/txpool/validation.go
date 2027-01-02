@@ -224,8 +224,16 @@ func validateCellsOsaka(sidecar *types.BlobTxCellSidecar) error {
 // code, or only an EIP-7702 delegation. An EIP-7851 delegation has disabled
 // the account's ECDSA key.
 func IsEOA(statedb *state.StateDB, addr common.Address) bool {
+	eligible, _ := SenderStatus(statedb, addr)
+	return eligible
+}
+
+// SenderStatus reports whether an account can send ECDSA transactions and
+// whether the EIP-7702 single-transaction limit applies at this head.
+func SenderStatus(statedb *state.StateDB, addr common.Address) (eligible, delegated bool) {
 	code := statedb.GetCode(addr)
-	return len(code) == 0 || types.IsEIP7702Delegation(code)
+	delegated = types.IsEIP7702Delegation(code)
+	return len(code) == 0 || delegated, delegated
 }
 
 // ValidationOptionsWithState define certain differences between stateful transaction
